@@ -285,6 +285,9 @@ func RestoreWithOptions(ctx context.Context, cfg config.Config, password, path s
 	if err := storage.New(cfg.ConfigDir).CheckNoControlServerRotation(); err != nil {
 		return RestoreResult{}, err
 	}
+	if err := checkRestoreStagingAbsent(cfg.ConfigDir); err != nil {
+		return RestoreResult{}, err
+	}
 	currentState, currentExists, err := loadRestoreTargetState(cfg.ConfigDir)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("load restore target identity: %w", err)
@@ -674,6 +677,9 @@ func validateBackupData(ctx context.Context, password string, data []byte) (vali
 	}
 	if metadata.SchemaVersion > config.CurrentStateSchemaVersion || state.SchemaVersion > config.CurrentStateSchemaVersion {
 		return validatedBackup{}, fmt.Errorf("backup schema %d is newer than supported schema %d", max(metadata.SchemaVersion, state.SchemaVersion), config.CurrentStateSchemaVersion)
+	}
+	if err := config.ValidateRelays(state); err != nil {
+		return validatedBackup{}, err
 	}
 	if err := validateStateSanity(state); err != nil {
 		return validatedBackup{}, err

@@ -6,8 +6,9 @@ The main example is [.env.example](../../.env.example).
 
 - `WEBUI_HOST`: Web UI bind address. Defaults to `127.0.0.1`.
 - `WEBUI_PORT`: Web UI port. Defaults to `51821`.
-- `SERVER_NAME`: optional ASCII alphanumeric name (up to 32 characters) shown in the panel header. It provides an initial or explicitly changed deployment value; the name always remains editable in the Web UI.
-- `PASSWORD`: Web UI password. Required for public binds and recommended always.
+- `SERVER_NAME`: optional ASCII alphanumeric name (up to 32 characters) shown in the panel header. It is not used in VPN client configs. The initial `.env` value seeds the saved name; later nonempty `.env` changes override it on restart, while UI edits stay in `state.json`.
+- `WEBUI_USERNAME`: Web UI administrator username. Defaults to `admin`. The sign-in form starts with an empty username field and supports password-manager autofill.
+- `PASSWORD`: Web UI administrator password. Required for every bind except a literal loopback IP with trusted proxy headers disabled. Bind hostnames, including `localhost`, require a password. In passwordless mode, the HTTP request host must be `localhost` or a loopback IP; custom panel domains require a password. Changing `WEBUI_USERNAME` preserves the existing password.
 - `SESSION_COOKIE_SECURE`: Secure cookie policy for UI sessions. Values: `auto`, `true`, `false`. Defaults to `auto`.
 - `WEBUI_TRUST_PROXY_HEADERS`: permits trusted `X-Forwarded-Proto` and `X-Forwarded-For` handling. Defaults to `false`.
 - `WEBUI_TRUSTED_PROXY_CIDRS`: comma-separated CIDRs allowed to supply forwarded headers. Required when `WEBUI_TRUST_PROXY_HEADERS=true`.
@@ -34,7 +35,7 @@ New installs keep runtime settings in `.env` and tunnel settings in `state.json`
 
 During a fresh install, `install.sh` runs a one-shot `awg-forge init` container before starting the service. That command creates `data/state.json` with the selected first tunnel. After that, `docker compose up -d` starts from ready state, and tunnel settings are managed from the Web UI/API and persisted in `state.json`.
 
-The installer also offers an optional server name. It is stored in `state.json` and can later be changed or removed from the compact name control next to the server address in the header. Manual initialization can use `--server-name MyServer`, and deployment configuration can provide `SERVER_NAME=MyServer`. AWG-Forge remembers the last startup value: a later external change to `SERVER_NAME` is applied, while an unchanged old value does not overwrite a newer UI edit after restart. UI edits update the persisted local panel name without changing the startup environment or the host `.env` file. In controller mode this name belongs to the local panel; selecting a remote node retains its separate enrollment identity. Renaming does not change tunnel configuration, client revisions or managed desired generation.
+The installer also offers an optional server name. It is stored in `state.json` and can later be changed or removed by clicking the server card in the sidebar or opening Interface settings on a narrow screen. Manual initialization can use `--server-name MyServer`, and deployment configuration can provide `SERVER_NAME=MyServer`. AWG-Forge remembers the last startup value: a later nonempty external change to `SERVER_NAME` is applied, while an unchanged old value does not overwrite a newer UI edit after restart. An empty startup value preserves the saved name; clear it in the UI to remove it. UI edits update the persisted local panel name without changing the startup environment or the host `.env` file. In controller mode this name belongs to the local panel; selecting a remote node retains its separate enrollment identity. Renaming does not change tunnel endpoints, client revisions, or managed desired generation.
 
 The installer asks for the protocol profile before tunnel defaults, so profile-specific defaults stay aligned. Pressing Enter on the profile question selects AWG 2.0. The installer selects a free UDP port from `30000-49999` by default; the profile ports below remain the defaults for manual selection:
 
@@ -105,10 +106,11 @@ The requirements are the same as domain HTTP-01: a non-loopback `WEBUI_HOST`, `P
 
 ```bash
 cd /opt/awg-forge
+: "${PUBLIC_IP:?Set PUBLIC_IP first}"
 # Set WEBUI_HOST=0.0.0.0 for IPv4, or WEBUI_HOST=:: for IPv6 in .env.
 docker compose up -d --force-recreate
 docker exec awg-forge awg-forge tls use acme-ip \
-  --ip <public-ipv4-or-ipv6> --email admin@example.com --accept-tos
+  --ip "${PUBLIC_IP:?Set PUBLIC_IP first}" --email admin@example.com --accept-tos
 docker restart awg-forge
 ```
 
@@ -238,6 +240,8 @@ Each tunnel has a `Server host` field in the Web UI. It defines the host awg-for
 
 On new installs this value is written to `state.json` during the first `awg-forge init`. Changing `SERVER_HOST` in `.env` after state exists does not rewrite existing tunnels.
 
+**Maintenance → Support** lists the hosts used in client configs. A tunnel with an empty host field inherits the host stored in `state.json`.
+
 This is useful when different tunnels are published through different subdomains, for example:
 
 ```text
@@ -311,7 +315,9 @@ If WARP is not configured yet, awg-forge automatically registers Cloudflare WARP
 
 `Maintenance` -> `WARP` is for operations: checking status, manually registering or re-registering WARP, restarting `warp0`, deleting WARP config, or importing a config manually.
 
-Manual import is only a fallback when you already have a Cloudflare WARP WireGuard/AmneziaWG config from an external generator or WARP client tool. In that case, open `Manual WARP config import`, paste the full config, and click `Import WARP config`.
+Manual import is only a fallback when you already have a Cloudflare WARP WireGuard/AmneziaWG config from an external generator or WARP client tool. In that case, open `Manual WARP config import`, paste the full config, and click `Import WARP config`. Optional AmneziaWG parameters are checked before the active config is replaced. The same checks run during backup restore and before applying a stored WARP config.
+
+The WARP interface uses the bundled `amneziawg-go` userspace runtime. `Jmin` must be at most `Jmax`. Signatures in `I1` through `I5` accept `<b HEX>` (with an optional `0x` prefix), `<t>`, `<r N>`, `<rc N>`, `<rd N>`, `<d>`, `<ds>`, and `<dz N>`. The kernel-only `<c>` tag is rejected. Lengths must be non-negative, and each signature may generate up to 65,535 bytes. The UAPI line, including `i1=` (or `i2=` through `i5=`) and the trailing newline, may be at most 65,536 bytes. Outer whitespace and comments are removed from the CPS value before measuring and rendering it.
 
 Existing client configs do not need to change when only egress mode changes, because the client still connects to the same AmneziaWG tunnel endpoint. Runtime routing/NAT changes on the server side.
 
@@ -321,7 +327,7 @@ Doctor checks WARP runtime, policy rules, and WARP-aware firewall expectations f
 
 AWG 3.x is included in the standard Docker image as one experimental profile. Selecting it in the Web UI is the explicit opt-in: the upstream 3.x implementation is still evolving, so enable and use the complete profile at your own risk. Existing tunnels are not converted, and AWG 2.0 remains the default and supported production profile.
 
-The image pins `amneziawg-go` 3.1.20260828 and `amneziawg-tools` 3.1.20260812, forces AWG 3.x through userspace, and exposes the `awg_3` profile without a separate environment flag, image, or Compose override. The profile reuses the same generated QUIC Initial-like `I1` mechanism as AWG 2.0.
+The image pins `amneziawg-go` at commit `08fe3d33bbb1` and `amneziawg-tools` 3.1.20260812, forces AWG 3.x through userspace, and exposes the `awg_3` profile without a separate environment flag, image, or Compose override. The profile reuses the same generated QUIC Initial-like `I1` mechanism as AWG 2.0.
 
 Client export supports downloaded `.conf`, the AmneziaWG QR containing that raw config, a typed structured AmneziaVPN QR, and `vpn://` containing base64url-encoded raw `.conf`. AmneziaVPN 5.0.1.5 is the minimum supported target for AWG 3.1 interoperability; do not use 5.0.0.5. `.conf` remains the stable fallback for client- or platform-specific import failures.
 

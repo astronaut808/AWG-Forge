@@ -37,30 +37,45 @@ make lint-actions-security
 make npm-audit
 make quality
 make ci
-make security
-make security-fast
-make docker-build
-make docker-smoke IMAGE=awg-forge:local
+git diff --check
 ```
 
-## Локальный запуск UI
+В Linux добавьте `--with-deps` при установке Chromium, если не хватает системных
+библиотек. `make ci` запускает тесты Go, shell-скриптов и интерфейса, линтеры и
+проверку контракта OpenAPI. Для отдельной проверки установки, обновления и
+удаления запустите `make test-shell`.
 
-Для локальной разработки обычно не нужно применять runtime tunnel changes:
+Исходники интерфейса находятся в `web/`. После изменений запустите
+`npm run ui:build`, чтобы обновить файлы, встроенные в бинарник Go.
+
+Используйте общие элементы из `web/src/ui.tsx`: `SelectField` привязывает список
+к полю и оформляет его в теме приложения, `ChoiceGroup` показывает небольшой
+набор вариантов настройки. Списки внутри диалога выводятся через портал в его
+корень, за пределами прокручиваемого содержимого. Сохраняйте имена полей формы,
+выбор с клавиатуры, возврат фокуса и закрытие одного слоя за раз по Escape.
+Действующую CSP менять не нужно.
+
+## Локальный запуск интерфейса
 
 ```bash
-CONFIG_DIR=/private/tmp/awg-forge-dev \
+config_dir="$(mktemp -d "${TMPDIR:-/tmp}/awg-forge-dev.XXXXXX")" &&
+CONFIG_DIR="$config_dir" \
 WEBUI_HOST=127.0.0.1 \
 WEBUI_PORT=51821 \
+WEBUI_USERNAME=admin \
 PASSWORD=test \
 APPLY_CONFIG=false \
 go run ./cmd/awg-forge serve
 ```
 
-Открой:
+Откройте <http://127.0.0.1:51821> и войдите с логином `admin` и паролем `test`.
+Данные сохраняются во временный каталог, а `APPLY_CONFIG=false` отключает
+применение настроек туннелей на хосте.
 
-```text
-http://127.0.0.1:51821
-```
+Для разработки интерфейса запустите `npm run ui:dev` и откройте
+<http://127.0.0.1:51923/static/>. Сервер разработки по умолчанию обращается к
+локальному серверу на `127.0.0.1:51821`. Если адрес отличается, задайте
+`AWG_UI_BACKEND`. Если порты браузерных тестов заняты, задайте `UI_TEST_PORT`.
 
 Стандартный Docker-образ содержит экспериментальный userspace runtime AWG 3.x.
 Для локальной проверки UI без применения конфигов явно включи ту же compiled capability:
@@ -176,11 +191,20 @@ make security-fast
 ```bash
 make docker-build
 make docker-smoke IMAGE=awg-forge:local
+make docker-runtime-smoke IMAGE=awg-forge:local
+make docker-relay-smoke IMAGE=awg-forge:local
 ```
 
-Generated frontend assets в `internal/server/static/assets/` и встроенные fonts исключены из Semgrep. Source of truth для UI — `web/src/`; generated output проверяется через `npm run ui:build` и `git diff --exit-code -- internal/server/static`.
+Для быстрой локальной проверки можно использовать `make security-fast`. Для
+проверки передачи зашифрованного IPv4-трафика по всем поддерживаемым профилям
+нужен Linux Docker Engine с `/dev/net/tun`. Тест использует изолированную сеть
+Docker. Обновление, откат и работу нативных VPN-клиентов проверяйте отдельно
+на тестовой установке.
 
-## Frontend
+Подготовь проверенный кандидат в релизной ветке и открой PR в `master`.
+После проверки развёртывания оформи датированную секцию changelog и версию
+OpenAPI. Создавай подписанный тег версии после попадания релизного коммита
+в `master`.
 
 `make ui-test` проверяет вход и выход, сохранение языка и темы, формы клиентов и туннелей, ошибки внутри форм, обслуживание, экспорт и кэш QR для AWG 2.0/3.x. Chromium запускается с настольным и мобильным размером окна, светлой/тёмной темой и английским/русским UI. Тесты используют настоящие HTTP handlers и временные данные при `APPLY_CONFIG=false`; они не подтверждают передачу VPN-трафика или совместимость нативных мобильных клиентов.
 
@@ -234,3 +258,8 @@ embedded static пересобирается через `npm run ui:build`. Cont
 `make quality`, `make security-fast`, `go test -race ./...`; приёмка итогового образа
 требует настоящего TLS/mTLS worker, браузера и Linux-root recovery tests. Native
 multi-host G12 остаётся самостоятельным release requirement.
+
+CI тега проверяет принадлежность коммита истории `master` и заметки релиза.
+Он собирает образ `linux/amd64` на Ubuntu 26.04, запускает Docker smoke-тесты
+и Trivy и проверяет UDP-реле с тем же образом на Ubuntu 24.04. Публикация
+GitHub Release зависит от успешной публикации образа.

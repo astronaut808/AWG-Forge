@@ -38,6 +38,7 @@ test("remote client CRUD confirms immutable intent, retries it, and clears it on
       return route.fulfill({ json: { controller_id: controller, node, state_epoch: controller, boot_id: controller, desired_generation: generation, snapshot_sequence: 1, observed_at: new Date().toISOString(), received_at: new Date().toISOString(), stale, available: true, desired: { tunnels: [{ id: "tunnel-a", name: "Tunnel A", interface: "awg0", profile: "awg2", enabled: true, listen_port: 1, revision: 1, clients }] }, observations: { tunnels: [], doctor: { scope: "runtime", tun_available: true, forwarding: true, runtime_unknown: 0, tunnels_down: 0, apply_failures: 0 } } } });
     });
     await page.goto(origin);
+    await page.getByLabel(m.ui.username, { exact: true }).fill("admin");
     await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
     await page.route("**/api/auth/status", (route) => route.fulfill({ json: { mode: "controller" } }));
     await page.getByRole("button", { name: m.login.logIn, exact: true }).click();

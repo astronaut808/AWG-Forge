@@ -265,11 +265,14 @@ func (runtime *Runtime) Serve(ctx context.Context) error {
 		runtime.mu.Unlock()
 		if closed {
 			drainErr := drain()
-			<-result
+			serveErr := <-result
 			if reason != nil {
 				return errors.Join(reason, drainErr)
 			}
-			return drainErr
+			if errors.Is(serveErr, http.ErrServerClosed) || errors.Is(serveErr, net.ErrClosed) {
+				return drainErr
+			}
+			return errors.Join(serveErr, drainErr)
 		}
 		expiry := time.NewTimer(time.Until(expiresAt))
 		select {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
 import type { Messages } from "./i18n";
 import type { ClientConfigExport, ClientConfigExportRequest, NodeProjection, NodeView } from "./types";
@@ -158,15 +158,15 @@ export function RemoteClientConfigExport({ node, controllerID, view, updated, un
 
   if (!choices.length && !confirmation && !phase && !message) return null;
   const disabled = !enabled || !selected || Boolean(phase);
-  return <section class="stack" aria-label={m.fleet.remoteConfigExport}>
+  return <section className="stack" aria-label={m.fleet.remoteConfigExport}>
     <label>{m.fleet.remoteExportClient}<select aria-label={m.fleet.remoteExportClient} value={selected?.key || ""} disabled={Boolean(phase)} onChange={(event) => { setTarget(event.currentTarget.value); setConfirmation(null); setMessage(""); }}>
       {choices.map((choice) => <option key={choice.key} value={choice.key}>{choice.tunnel.name} / {choice.client.name}</option>)}
     </select></label>
-    {!supported && <p class="muted">{m.fleet.remoteExportUnsupported}</p>}
-    {!enabled && supported && <p class="muted">{m.fleet.remoteExportUnsafe}</p>}
-    {confirmation ? <div class="notice warn"><p>{confirmation.nodeName} · {confirmation.tunnelName} · {confirmation.clientName}</p><p>{m.fleet.remoteExportImpact}</p><div class="actions"><button class="button" type="button" onClick={() => void submit()}>{m.fleet.remoteExportConfirm}</button><button class="button" type="button" onClick={() => setConfirmation(null)}>{m.fleet.clientCancel}</button></div></div>
-      : <div class="actions"><button class="button" type="button" disabled={disabled} onClick={begin}>{m.fleet.remoteExport}</button>{phase && <button class="button" type="button" onClick={() => { cancel(); setPhase(null); setMessage(m.fleet.remoteExportUnknown); }}>{m.fleet.remoteExportCancel}</button>}</div>}
-    {phase && <p role="status" class="notice warn">{phase === "preparing" ? m.fleet.remoteExportPreparing : m.fleet.remoteExportDownloading}</p>}
-    {message && <p role="status" class="notice">{message}</p>}
+    {!supported && <p className="muted">{m.fleet.remoteExportUnsupported}</p>}
+    {!enabled && supported && <p className="muted">{m.fleet.remoteExportUnsafe}</p>}
+    {confirmation ? <div className="notice warn"><p>{confirmation.nodeName} · {confirmation.tunnelName} · {confirmation.clientName}</p><p>{m.fleet.remoteExportImpact}</p><div className="actions"><button className="button" type="button" onClick={() => void submit()}>{m.fleet.remoteExportConfirm}</button><button className="button" type="button" onClick={() => setConfirmation(null)}>{m.fleet.clientCancel}</button></div></div>
+      : <div className="actions"><button className="button" type="button" disabled={disabled} onClick={begin}>{m.fleet.remoteExport}</button>{phase && <button className="button" type="button" onClick={() => { cancel(); setPhase(null); setMessage(m.fleet.remoteExportUnknown); }}>{m.fleet.remoteExportCancel}</button>}</div>}
+    {phase && <p role="status" className="notice warn">{phase === "preparing" ? m.fleet.remoteExportPreparing : m.fleet.remoteExportDownloading}</p>}
+    {message && <p role="status" className="notice">{message}</p>}
   </section>;
 }

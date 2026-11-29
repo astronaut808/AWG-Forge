@@ -563,7 +563,7 @@ func TestControllerRegistryRestoreFailedRollbackKeepsGate(t *testing.T) {
 			failed := false
 			err = restoreControllerWithFiles(ctx, f.cfg, testPassword, f.state, validated, func(root string, files []restoreFile) error {
 				return restoreFilesWithRename(root, files, func(src, dst string) error {
-					if failed || strings.Contains(src, ".restore-tmp-") {
+					if failed || filepath.Dir(src) == filepath.Join(root, restoreStagingName, "new") {
 						failed = true
 						return errors.New("injected file switch and rollback failure")
 					}

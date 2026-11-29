@@ -42,12 +42,22 @@ test("fleet views fence delayed responses, epochs and logout and remain read-onl
     await route.fulfill({ json: { controller_id: controller, node, state_epoch: controller, boot_id: controller, desired_generation: 0, snapshot_sequence: 1, observed_at: null, received_at: null, stale: true, available: false, desired: null, observations: null } }).catch(() => {});
   });
   await page.goto(origin);
+  await page.getByLabel(m.ui.username, { exact: true }).fill("admin");
   await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
   await page.route("**/api/auth/status", (route) => route.fulfill({ json: { mode: "controller" } }));
   await page.getByRole("button", { name: m.login.logIn, exact: true }).click();
+  const expectLocalServerEditor = async (available: boolean) => {
+    await page.getByRole("button", { name: m.ui.interfaceSettings, exact: true }).click();
+    const preferences = page.getByRole("dialog", { name: m.ui.interfaceSettings });
+    await expect(preferences).toBeVisible();
+    await expect(preferences.locator(".server-name-action")).toHaveCount(available ? 1 : 0);
+    await preferences.getByRole("button", { name: m.common.close, exact: true }).last().click();
+  };
   const selector = page.getByLabel(m.fleet.server, { exact: true });
   await expect(selector.locator("option")).toHaveCount(2);
-  await expect(page.getByRole("button", { name: m.serverName.add, exact: true })).toBeVisible();
+  if (!testInfo.project.use.isMobile) {
+    await expect(page.getByRole("button", { name: m.serverName.add, exact: true })).toBeVisible();
+  }
   await expect.poll(() => Boolean(releaseInventory), { timeout: 10_000 }).toBe(true);
   await page.getByRole("button", { name: m.fleet.nextPage, exact: true }).click();
   await expect(selector.locator("option")).toHaveCount(2);
@@ -72,13 +82,17 @@ test("fleet views fence delayed responses, epochs and logout and remain read-onl
   await expect(page.getByRole("button", { name: m.serverName.add, exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: m.serverName.edit, exact: true })).toHaveCount(0);
   await expect(page.getByText(m.fleet.noSnapshot, { exact: true })).toBeVisible();
+  await expectLocalServerEditor(false);
   nodes[1].boot_id = "44444444-4444-4444-8444-444444444444";
   nodes[1].status = "offline";
   await expect(page.getByText(m.fleet.offline, { exact: true })).toBeVisible({ timeout: 12_000 });
   await selector.selectOption("");
   await expect(page.getByRole("heading", { name: "Remote 1", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: m.common.maintenance, exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: m.serverName.add, exact: true })).toBeVisible();
+  if (!testInfo.project.use.isMobile) {
+    await expect(page.getByRole("button", { name: m.serverName.add, exact: true })).toBeVisible();
+  }
+  await expectLocalServerEditor(true);
   await selector.selectOption(nodes[1].node_id);
   let releaseLogout: (() => void) | undefined;
   await page.route("**/api/logout", async (route) => {
@@ -138,6 +152,7 @@ test("node refresh waits for accepted correlation and fences delayed context", a
     return route.fulfill({ json: { controller_id: controller, node, state_epoch: controller, boot_id: controller, desired_generation: generation, snapshot_sequence: sequence, observed_at: new Date().toISOString(), received_at: new Date().toISOString(), stale: false, available: true, desired: { tunnels: [] }, observations: { tunnels: [], doctor: { scope: "runtime" } } } }).catch(() => {});
   });
   await page.goto(origin);
+  await page.getByLabel(m.ui.username, { exact: true }).fill("admin");
   await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
   await page.route("**/api/auth/status", (route) => route.fulfill({ json: { mode: "controller" } }));
   await page.getByRole("button", { name: m.login.logIn, exact: true }).click();

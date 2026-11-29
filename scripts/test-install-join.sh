@@ -61,6 +61,11 @@ timeout() {
   "$@"
 }
 join_require_prerequisites() { :; }
+if ! command -v flock >/dev/null; then
+  flock() {
+    python3 -c 'import fcntl, sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
+  }
+fi
 run_join() {
   (
     # $$ is inherited by Bash subshells. An exec'd child reports this exact
@@ -105,6 +110,29 @@ printf 'custom Compose mounts networks logging\n' >"$owned_workdir/docker-compos
 printf 'CUSTOM=value\n' >"$owned_workdir/.env"
 printf 'existing state bytes\n' >"$owned_workdir/data/state.json"
 before="$(cksum "$owned_workdir/docker-compose.yml" "$owned_workdir/.env" "$owned_workdir/data/state.json")"
+
+for blocked_by in lock pending-upgrade; do
+  : >"$docker_log"
+  if (
+    cd "$owned_workdir"
+    if [[ "$blocked_by" == lock ]]; then
+      exec 9<.
+      flock -n 9
+    else
+      touch .awg-forge-upgrade-pending
+    fi
+    run_join join --workdir "$owned_workdir" --maintenance "${common[@]}" </dev/null
+  ); then
+    printf 'FAIL enrollment changed an installation blocked by %s\n' "$blocked_by" >&2
+    exit 1
+  fi
+  [[ "$blocked_by" != pending-upgrade ]] || rm -- "$owned_workdir/.awg-forge-upgrade-pending"
+  if grep -Eq '^(stop|start|create) ' "$docker_log"; then
+    printf 'FAIL enrollment reached Docker lifecycle commands with %s\n' "$blocked_by" >&2
+    exit 1
+  fi
+done
+printf 'OK join rejects an active lifecycle lock and an interrupted upgrade\n'
 fixture_env=$'KEEP_CUSTOM=value\n'
 : >"$docker_log"
 run_join join --workdir "$owned_workdir" --mode existing --maintenance "${common[@]}" </dev/null

@@ -17,6 +17,21 @@ handle_existing_install ""
 
 printf 'OK   clean install continues past existing-install detection\n'
 
+(
+  prompt() { printf '%s' "${profile_choice:-$2}"; }
+
+  profile_choice=""
+  [[ "$(choose_install_profile 2>"$test_dir/profile-menu")" == "awg_2_0" ]]
+  grep -Eq '^4\) AmneziaWG 3\.x \(experimental' "$test_dir/profile-menu"
+  profile_choice=4
+  profile="$(choose_install_profile 2>/dev/null)"
+  [[ "$profile" == "awg_3" ]]
+  [[ "$(profile_default_name "$profile")" == "awg3" ]]
+  [[ "$(profile_default_port "$profile")" == "51840" ]]
+  [[ "$(profile_default_subnet "$profile")" == "10.30.0.0/24" ]]
+  printf 'OK   fresh install offers AWG 3.x and defaults to AWG 2.0\n'
+)
+
 touch "$ENV_FILE"
 if ! existing_install_found; then
   printf 'FAIL existing install was not detected\n' >&2
@@ -58,15 +73,14 @@ fi
 printf 'OK   runtime env is split from explicit state init\n'
 
 if ! grep -qx 'SERVER_NAME=' "$ENV_FILE"; then
-  printf 'FAIL runtime .env does not expose optional SERVER_NAME\n' >&2
+  printf 'FAIL fresh install does not include optional server name\n' >&2
   exit 1
 fi
-if ! validate_server_name '' || ! validate_server_name 'Moscow02' || validate_server_name 'moscow-02' || validate_server_name 'имя'; then
-  printf 'FAIL installer server-name validation does not match the application contract\n' >&2
+if ! validate_server_name "" || ! validate_server_name Moscow02 || validate_server_name moscow-02 || validate_server_name Москва || validate_server_name "$(printf 'a%.0s' {1..33})"; then
+  printf 'FAIL installer server name validation\n' >&2
   exit 1
 fi
-
-printf 'OK   optional server name is available and validated\n'
+printf 'OK   optional server name validation\n'
 
 if ! grep -qx 'DATABASE_MODE=sqlite' "$ENV_FILE"; then
   printf 'FAIL fresh install does not enable SQLite by default\n' >&2
@@ -198,6 +212,15 @@ if [[ "$(random_available_udp_port "30000-30002")" != "30002" ]]; then
 fi
 
 printf 'OK   automatic UDP port selection skips occupied ports\n'
+(
+  running_as_root() { return 0; }
+  iptables() {
+    printf '%s\n' '-A PREROUTING -p udp -m udp --dport 30002 -m comment --comment "awg-forge-relay-0123456789abcdef-dnat" -j DNAT --to-destination 192.0.2.20:40123'
+  }
+  [[ "$(managed_relay_ports)" == ' 30002 ' ]]
+  [[ "$(random_available_udp_port "30000-30002")" == 30000 ]]
+)
+printf 'OK   automatic UDP port selection skips relay reservations\n'
 
 write_compose_if_missing
 if ! grep -A4 '^    logging:$' "$COMPOSE_FILE" | grep -qx '      driver: local'; then
@@ -215,6 +238,8 @@ cat >"$ENV_FILE" <<'EOF'
 WEBUI_HOST=127.0.0.1
 WEBUI_PORT=51821
 PASSWORD=existing-password
+WEBUI_USERNAME=operator
+SERVER_NAME=ExistingName
 SESSION_SECRET=existing-secret
 SERVER_NAME=ExistingName
 EXTERNAL_INTERFACE=eth0
@@ -237,12 +262,17 @@ if ! grep -qx 'WEBUI_PORT=51900' "$ENV_FILE" || ! grep -qx 'EXTERNAL_INTERFACE=e
   printf 'FAIL reconfigure did not update selected runtime settings\n' >&2
   exit 1
 fi
-if ! grep -qx 'PASSWORD=existing-password' "$ENV_FILE" || ! grep -qx 'SESSION_SECRET=existing-secret' "$ENV_FILE"; then
+if ! grep -qx 'WEBUI_USERNAME=operator' "$ENV_FILE" || ! grep -qx 'PASSWORD=existing-password' "$ENV_FILE" || ! grep -qx 'SESSION_SECRET=existing-secret' "$ENV_FILE"; then
   printf 'FAIL reconfigure changed existing credentials\n' >&2
   exit 1
 fi
 
 printf 'OK   reconfigure preserves operational settings\n'
+
+if ! grep -qx 'SERVER_NAME=ExistingName' "$ENV_FILE"; then
+  printf 'FAIL reconfigure changed existing server name\n' >&2
+  exit 1
+fi
 
 if grep -Eq '^[[:space:]]*(TUNNEL_NAME|LISTEN_PORT|IPV4_SUBNET|DNS|ALLOWED_IPS|PERSISTENT_KEEPALIVE|MTU|PROTOCOL_PROFILE)=' "$repo_root/Dockerfile"; then
   printf 'FAIL Docker image ENV contains tunnel init variables\n' >&2
@@ -277,3 +307,150 @@ if ! grep -q 'https://docs.docker.com/engine/install/' "$test_dir/no-docker.log"
 fi
 
 printf 'OK   missing Docker exits before creating the install directory\n'
+
+(
+  relay_id=0123456789abcdef
+  relay_dir="$test_dir/relay-recovery"
+  mkdir -p "$relay_dir"
+  current="$relay_dir/compose.yaml"
+  next="$relay_dir/compose.next.yaml"
+  old_hash="$(printf '%064d' 1)"
+  new_hash="$(printf '%064d' 2)"
+  live_hash="$old_hash"
+  healthy=true
+  image_present=true
+  restore_ok=true
+  : >"$current"
+  : >"$next"
+  docker() {
+    case "$1" in
+      ps) if [[ -n "$live_hash" ]]; then printf 'abcd\n'; fi ;;
+      inspect) printf '%s\n' "$live_hash" ;;
+      image) "$image_present" ;;
+      *) return 1 ;;
+    esac
+  }
+  relay_compose() {
+    case "$2" in
+      config)
+        if [[ "$3" == --images ]]; then printf 'relay-fixture\n'
+        elif [[ "$1" == "$current" ]]; then printf 'relay %s\n' "$old_hash"
+        else printf 'relay %s\n' "$new_hash"
+        fi ;;
+      up) [[ "$1" == "$current" ]] && "$restore_ok" && printf 'restored\n' >>"$relay_dir/actions" ;;
+      *) return 1 ;;
+    esac
+  }
+  relay_runtime_action() {
+    case "$2" in
+      status) "$healthy" ;;
+      remove) printf 'removed %s\n' "${1##*/}" >>"$relay_dir/actions" ;;
+      *) return 1 ;;
+    esac
+  }
+  relay_recover_update
+  [[ -f "$current" && ! -e "$next" && ! -e "$relay_dir/actions" ]]
+
+  live_hash="$new_hash"
+  printf 'new\n' >"$next"
+  relay_recover_update
+  [[ "$(cat "$current")" == new && ! -e "$next" && ! -e "$relay_dir/actions" ]]
+
+  live_hash=""
+  healthy=false
+  : >"$next"
+  relay_recover_update
+  [[ -f "$current" && ! -e "$next" ]]
+  [[ "$(cat "$relay_dir/actions")" == $'removed compose.next.yaml\nrestored' ]]
+
+  image_present=false
+  restore_ok=false
+  : >"$next"
+  : >"$relay_dir/actions"
+  if relay_recover_update; then
+    printf 'FAIL relay recovery hid a failed restore\n' >&2
+    exit 1
+  fi
+  [[ -f "$next" && ! -s "$relay_dir/actions" ]]
+  restore_ok=true
+  relay_recover_update
+  [[ ! -e "$next" && "$(cat "$relay_dir/actions")" == restored ]]
+)
+printf 'OK   relay recovery keeps a healthy container or restores the previous configuration\n'
+
+(
+  current=compose.yaml
+  next=compose.next.yaml
+  replacement_log="$test_dir/relay-replacement"
+  fail_stop=false
+  relay_compose() {
+    printf '%s\n' "$*" >>"$replacement_log"
+    [[ "$2" != kill ]] || ! "$fail_stop"
+  }
+  relay_runtime_action() { printf '%s\n' "$*" >>"$replacement_log"; }
+  relay_stop_for_replacement
+  [[ "$(cat "$replacement_log")" == $'compose.yaml kill -s SIGKILL relay\ncompose.yaml down\ncompose.next.yaml remove' ]]
+  : >"$replacement_log"
+  fail_stop=true
+  if relay_stop_for_replacement; then
+    printf 'FAIL relay replacement accepted a failed stop\n' >&2
+    exit 1
+  fi
+  [[ "$(cat "$replacement_log")" == 'compose.yaml kill -s SIGKILL relay' ]]
+)
+printf 'OK   relay replacement stops the old writer before cleaning rules with the new image\n'
+
+for scenario in old-stopped no-container new-running image-missing cleanup-failed mapping-left; do
+  (
+    relay_dir="$test_dir/relay-remove-$scenario"
+    mkdir "$relay_dir"
+    current="$relay_dir/compose.yaml"
+    next="$relay_dir/compose.next.yaml"
+    : >"$current"
+    : >"$next"
+    mkdir "$relay_dir/runtime"
+    : >"$relay_dir/runtime/mapping"
+    actions="$test_dir/relay-remove-$scenario.log"
+    docker() {
+      [[ "$*" == 'image inspect fixture-next' && "$scenario" != image-missing ]]
+    }
+    relay_compose() {
+      case "$2" in
+        config) [[ "$1" == "$next" ]] && printf 'fixture-next\n' ;;
+        kill|down) printf '%s %s\n' "${1##*/}" "$2" >>"$actions" ;;
+        *) return 1 ;;
+      esac
+    }
+    relay_runtime_action() {
+      printf '%s %s\n' "${1##*/}" "$2" >>"$actions"
+      [[ "$scenario" != cleanup-failed ]] || return 1
+      if [[ "$scenario" != mapping-left ]]; then
+        rm -f -- "$relay_dir/runtime/mapping"
+      fi
+    }
+    live="$current"
+    case "$scenario" in
+      no-container) live="" ;;
+      new-running) live="$next" ;;
+    esac
+    if [[ "$scenario" == cleanup-failed || "$scenario" == mapping-left ]]; then
+      if relay_remove_installation "$live" 2>"$test_dir/relay-remove-$scenario.err"; then
+        printf 'FAIL relay removal accepted incomplete cleanup\n' >&2
+        exit 1
+      fi
+      [[ -f "$current" && -f "$next" && -f "$relay_dir/runtime/mapping" ]]
+    else
+      relay_remove_installation "$live"
+      [[ ! -e "$relay_dir" ]]
+    fi
+    case "$scenario" in
+      old-stopped|cleanup-failed|mapping-left)
+        [[ "$(cat "$actions")" == $'compose.yaml kill\ncompose.yaml down\ncompose.next.yaml remove' ]] ;;
+      no-container|new-running)
+        [[ "$(cat "$actions")" == 'compose.next.yaml remove' ]] ;;
+      image-missing)
+        [[ "$(cat "$actions")" == 'compose.yaml remove' ]] ;;
+    esac
+  )
+done
+printf 'OK   interrupted relay removal uses the downloaded replacement and preserves recovery on failure\n'

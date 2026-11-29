@@ -2,10 +2,12 @@ COMPOSE ?= docker compose
 CONTAINER ?= awg-forge
 IMAGE ?= awg-forge:local
 GITLEAKS_LOG_OPTS ?= HEAD
-GOVULNCHECK_VERSION ?= v1.1.4
+GOVULNCHECK_VERSION ?= $(shell cat build/govulncheck.version)
 ACTIONLINT_VERSION ?= v1.7.12
+NPM ?= npm
 
-.PHONY: test test-race test-shell vet build lint-go lint-js lint-markdown lint-shell lint-docker lint-actions lint-actions-security quality ui-build ui-check ui-test api-contract ci vuln-check npm-audit security security-fast docker-smoke updates updates-local updates-docker update-amneziawg-refs docker-build docker-up docker-down
+.PHONY: test test-race test-shell vet build lint-go lint-js lint-markdown lint-shell lint-docker lint-actions lint-actions-security quality ui-build ui-check ui-test api-contract ci vuln-check npm-audit security security-fast docker-smoke docker-runtime-smoke docker-relay-smoke updates updates-local updates-docker update-amneziawg-refs docker-build docker-up docker-down
+.PHONY: mod-check vuln-check-app vuln-check-runtime
 
 test:
 	go test ./...
@@ -14,7 +16,7 @@ test-race:
 	go test -race ./...
 
 test-shell:
-	bash -n install.sh uninstall.sh scripts/*.sh
+	for script in install.sh uninstall.sh scripts/*.sh; do bash -n "$$script" || exit; done
 	bash scripts/test-install.sh
 	bash scripts/test-install-dependencies.sh
 	bash scripts/test-install-join.sh
@@ -28,14 +30,18 @@ vet:
 build:
 	go build ./...
 
+mod-check:
+	go mod tidy -diff
+	go mod verify
+
 lint-go:
 	golangci-lint run
 
 lint-js:
-	npm run ui:lint
+	$(NPM) run ui:lint
 
 lint-markdown:
-	npm run docs:lint
+	$(NPM) run docs:lint
 
 lint-shell:
 	shellcheck --severity=warning install.sh uninstall.sh scripts/*.sh
@@ -50,44 +56,57 @@ lint-actions-security:
 	zizmor --offline --pedantic .
 
 quality: lint-markdown
-	npm run quality:aislop
+	$(NPM) run quality:aislop
 
 ui-check:
-	npm run ui:check
+	$(NPM) run ui:check
 
 ui-build:
-	npm run ui:build
+	$(NPM) run ui:build
 
 ui-test:
-	npm run ui:test
+	$(NPM) run ui:test
 
 api-contract:
-	npm run api:contract
-	go test ./internal/server -run '^Test(API(ErrorResponseContract|ContractRegenerateProtocolRejectsMalformedJSON)|Idempotency|OpenAPIContract)'
+	$(NPM) run api:contract
+	go test ./internal/server -run '^Test(API(ErrorResponseContract|ContractRegenerateProtocolRejectsMalformedJSON|ContractRelayLifecycle)|Idempotency|OpenAPIContract)'
 
-ci: ui-check ui-test api-contract test test-shell vet build lint-go lint-js quality
+ci: mod-check ui-check ui-test api-contract test test-shell vet build lint-go lint-js quality
 
-vuln-check:
-	go run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
-	GOVULNCHECK_VERSION=$(GOVULNCHECK_VERSION) bash scripts/check-amneziawg-runtime-vulns.sh
+vuln-check: vuln-check-app vuln-check-runtime
+
+vuln-check-app:
+	go run "golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)" ./...
+
+vuln-check-runtime:
+	GOVULNCHECK_VERSION="$(GOVULNCHECK_VERSION)" bash scripts/check-amneziawg-runtime-vulns.sh
 
 npm-audit:
-	npm audit --package-lock-only --include=dev --include=optional --include=peer --audit-level=moderate --offline=false
+	$(NPM) audit --package-lock-only --include=dev --include=optional --include=peer --audit-level=moderate --offline=false
 
 security:
 	$(MAKE) vuln-check npm-audit lint-shell lint-docker lint-actions lint-actions-security
 	gitleaks git --redact --no-banner --log-opts="$(GITLEAKS_LOG_OPTS)" .
-	trivy fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 .
+	node scripts/check-worktree-secrets.mjs
+	trivy fs --scanners vuln --include-dev-deps --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 .
 	semgrep --config=auto --disable-version-check --error .
 
 security-fast:
 	$(MAKE) vuln-check npm-audit lint-shell lint-docker lint-actions lint-actions-security
 	gitleaks git --redact --no-banner --log-opts="$(GITLEAKS_LOG_OPTS)" .
-	trivy fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --quiet .
+	node scripts/check-worktree-secrets.mjs
+	trivy fs --scanners vuln --include-dev-deps --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --quiet .
 	semgrep --config=p/golang --config=p/typescript --disable-version-check --error .
 
 docker-smoke:
 	IMAGE=$(IMAGE) bash scripts/test-docker-image.sh
+
+docker-runtime-smoke:
+	IMAGE=$(IMAGE) node scripts/test-docker-runtime.mjs
+
+docker-relay-smoke:
+	IMAGE=$(IMAGE) bash scripts/test-docker-relay-awg.sh
+	IMAGE=$(IMAGE) bash scripts/test-docker-relay.sh
 
 updates: updates-local
 

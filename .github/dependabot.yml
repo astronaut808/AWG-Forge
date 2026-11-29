@@ -48,6 +48,6 @@ updates:
       default-days: 7
     open-pull-requests-limit: 5
     groups:
-      docker-dependencies:
+      docker-images:
         patterns:
           - "*"

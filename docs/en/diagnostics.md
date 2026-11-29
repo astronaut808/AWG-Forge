@@ -52,7 +52,7 @@ Do not paste private keys or complete client configs into diagnostics reports.
 On the server, capture only the tunnel port while reproducing one connection attempt:
 
 ```bash
-sudo tcpdump -ni <external-interface> "udp dst port <listen-port>"
+sudo tcpdump -ni "${EXTERNAL_INTERFACE:?Set EXTERNAL_INTERFACE first}" "udp dst port ${LISTEN_PORT:?Set LISTEN_PORT first}"
 ```
 
 If no packets arrive on the selected interface:
@@ -179,13 +179,14 @@ When troubleshooting “connected but no internet”, useful events include:
 
 ## Encrypted Backup / Restore
 
-Backups are different from support bundles: they contain secret material, including `state.json`, private keys, preshared keys, and rendered `.conf` files.
+This release reads v3 and v4 backups and creates v5 backups. Keep a backup made before upgrading if you may need to downgrade: older releases do not accept the v5 state and backup schema.
 
-Backups are always encrypted with a dedicated password:
+Backups contain private keys and client configurations. Keep the archive and its password private. In Bash, read the password without echoing it or writing it into the command history.
 
 ```bash
-docker exec -e BACKUP_PASSWORD='long-random-backup-password' awg-forge awg-forge backup /tmp/awg-forge.afbackup
-docker cp awg-forge:/tmp/awg-forge.afbackup ./awg-forge-backup-YYYYMMDD-HHMMSS.afbackup
+IFS= read -rsp 'Backup password: ' BACKUP_PASSWORD
+printf '\n'
+export BACKUP_PASSWORD
 ```
 
 Verify the backup with the same password while the server is running:
@@ -212,7 +213,19 @@ directory also makes it available to the one-shot restore container.
 
 `restore verify` decrypts and validates the backup, renders server and client configs in memory, and prints a redacted summary. It does not write to the config directory, create a pre-restore backup, restart tunnels, or change runtime state.
 
-In the UI, open `Maintenance` -> `Backup & restore` to upload an `.afbackup` file and run the same verification as a dry-run. Actual restore remains CLI-only.
+```bash
+test -f "$backup_file" &&
+  docker compose stop awg-forge &&
+  docker compose run --rm --no-deps -T -e BACKUP_PASSWORD \
+    --volume "$backup_file:/tmp/backup.afbackup:ro" \
+    awg-forge restore /tmp/backup.afbackup &&
+  docker compose up -d awg-forge
+unset BACKUP_PASSWORD
+```
+
+For a local binary, stop the running process before restoring. Use the same `BACKUP_PASSWORD` environment variable with `awg-forge backup`, `awg-forge restore verify`, and `awg-forge restore`.
+
+In the UI, open `Maintenance` → `Backup and restore` to verify an `.afbackup` without applying it. Verification prints a redacted summary and leaves the tunnel configuration unchanged.
 
 Before replacing the current config directory, restore keeps an encrypted pre-restore backup in `backups/` inside the restored config directory.
 Existing `backups/` archives and the configured audit log with its rotations
@@ -286,6 +299,10 @@ Do not start both copies. Keep the clone offline and use detached restore before
 reuse. The controller fences competing process starts, but cannot identify a
 complete clone reliably; revoke copied credentials on the former controller
 separately when applicable.
+
+If restore installs the new configuration and then cannot remove the staging directory, it succeeds and prints a warning with the directory path. Check the restored service before removing the remaining files.
+
+If staging fails, restore returns entries already moved to their original locations. A failed rollback leaves the remaining original files in `.restore-pending/old/` and blocks retries. Keep the service stopped and preserve the entire configuration directory before manual recovery. Older `.restore-old-*` recovery directories also block a new restore. Delete recovery directories only after checking the recovered state. Private directories use `0700` and restored files use `0600`.
 
 Restore checks:
 
@@ -380,7 +397,7 @@ Then:
 - check IPv4 forwarding;
 - check host firewall/UFW;
 - in bridge mode, check that the tunnel UDP port is published;
-- issue a fresh client config from `Config` if tunnel settings or protocol params changed.
+- issue a fresh client config from `Actions` → `Connect` if tunnel settings or protocol params changed.
 
 If `doctor` reports:
 
@@ -395,12 +412,7 @@ docker exec awg-forge awg-forge tunnel restart
 docker exec awg-forge awg-forge doctor
 ```
 
-If restart does not help, remove the stale link in the host/container network namespace and apply the tunnel again. With host networking this is usually:
-
-```bash
-docker exec awg-forge ip link delete <interface>
-docker exec awg-forge awg-forge tunnel restart
-```
+If restart does not help, use Doctor and `ip link show` to confirm the exact AWG tunnel interface before removing a stale link. With host networking, commands in the container can delete interfaces on the host. Only remove the verified tunnel interface. Restart that tunnel from its page in the UI.
 
 If `doctor` reports an `external route` mismatch, NAT may be configured for the wrong interface. Check `ip route get 1.1.1.1` and update `EXTERNAL_INTERFACE`.
 

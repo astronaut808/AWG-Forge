@@ -9,13 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/astronaut808/awg-forge/internal/config"
 	"github.com/google/uuid"
 )
 
 func testBrowserClientCRUDAdmission(t *testing.T, action string) {
 	auth, closeDB, now := controllerServerTestAuth(t)
 	defer closeDB()
-	w := &web{controllerAuth: auth, sessions: []byte("test-session-secret")}
+	w := &web{cfg: config.Config{Password: "standalone-fixture"}, controllerAuth: auth, sessions: []byte("test-session-secret")}
 	handler := w.security(w.requireAuth(w.controllerNodesAPI))
 	node := uuid.NewString()
 	valid := `{"operation_id":"` + uuid.NewString() + `","idempotency_key":"` + uuid.NewString() + `","expected_state_epoch":"` + uuid.NewString() + `","expected_binding_epoch":1,"expected_desired_generation":1,"tunnel_id":"awg0","client_id":"0123456789abcdef","name":"phone"}`

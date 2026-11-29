@@ -1,5 +1,5 @@
-import { expect, test } from "@playwright/test";
-import { messages } from "../src/i18n";
+import { expect } from "@playwright/test";
+import { test } from "./fixtures";
 
 const invitationID = "12345678-1234-4234-8234-123456789abc";
 const enrollmentID = "22345678-1234-4234-8234-123456789abc";
@@ -7,11 +7,9 @@ const controllerID = "32345678-1234-4234-8234-123456789abc";
 const nodeID = "42345678-1234-4234-8234-123456789abc";
 const syntheticSecret = "onboarding-canary-".padEnd(43, "x");
 
-test("node onboarding compares explicitly, waits for presence, rejects XSS and keeps secret out of public artifacts", async ({ page }, testInfo) => {
-  const m = messages[testInfo.project.use.locale?.startsWith("ru") ? "ru" : "en"];
+test("node onboarding compares explicitly, waits for presence, rejects XSS and keeps secret out of public artifacts", async ({ page, m, session }) => {
+  await page.context().addCookies(session.cookies);
   await page.goto("/");
-  await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
-  await page.getByRole("button", { name: m.login.logIn, exact: true }).click();
   await expect(page.getByRole("button", { name: m.common.logOut, exact: true })).toBeVisible();
   let phase = "waiting";
   let connected = false;
@@ -36,8 +34,8 @@ test("node onboarding compares explicitly, waits for presence, rejects XSS and k
     return route.fulfill({ status: 404, json: { error: "unknown" } });
   });
   await page.getByRole("button", { name: m.common.maintenance, exact: true }).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+  await page.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: m.maintenance.tabs.controller });
   await dialog.getByRole("button", { name: m.onboarding.add, exact: true }).click();
   await dialog.getByLabel(m.onboarding.name, { exact: true }).fill(name);
   await dialog.getByRole("button", { name: m.onboarding.invite, exact: true }).click();
@@ -68,11 +66,9 @@ test("node onboarding compares explicitly, waits for presence, rejects XSS and k
   expect(polls).toBe(stoppedPolls);
 });
 
-test("node onboarding discards replies and secret when closed or account changes", async ({ page }, testInfo) => {
-  const m = messages[testInfo.project.use.locale?.startsWith("ru") ? "ru" : "en"];
+test("node onboarding discards replies and secret when closed or account changes", async ({ page, m, session }) => {
+  await page.context().addCookies(session.cookies);
   await page.goto("/");
-  await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
-  await page.getByRole("button", { name: m.login.logIn, exact: true }).click();
   await expect(page.getByRole("button", { name: m.common.logOut, exact: true })).toBeVisible();
   let username = "admin";
   let pendingInvitation: (() => Promise<void>) | null = null;
@@ -86,8 +82,8 @@ test("node onboarding discards replies and secret when closed or account changes
     return route.fulfill({ json: { invitation_id: invitationID, controller_id: controllerID, status: "waiting", connected: false, expires_at: new Date(Date.now() + 600_000).toISOString() } });
   });
   await page.getByRole("button", { name: m.common.maintenance, exact: true }).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+  await page.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: m.maintenance.tabs.controller });
   await dialog.getByRole("button", { name: m.onboarding.add, exact: true }).click();
   await dialog.getByRole("button", { name: m.onboarding.invite, exact: true }).click();
   await expect.poll(() => Boolean(pendingInvitation)).toBe(true);

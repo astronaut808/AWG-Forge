@@ -7,6 +7,9 @@ import type {
   AuditEvent,
   DoctorResult,
   FirewallReport,
+  Relay,
+  RelayHealth,
+  RelaySettings,
   RestoreReport,
   TrafficSummary,
   TunnelSuggestion,
@@ -79,8 +82,8 @@ async function errorText(res: Response): Promise<string> {
   return (await errorDetails(res)).message;
 }
 
-export function login(password: string): Promise<{ ok: true }> {
-  return request("/api/login", { method: "POST", body: { password } });
+export function login(username: string, password: string): Promise<{ ok: true }> {
+  return request("/api/login", { method: "POST", body: { username, password } });
 }
 
 export type AuthMode = "standalone" | "activating" | "controller";
@@ -172,7 +175,7 @@ export function updateServerName(name: string) {
 }
 
 export function createTunnel(body: { profile: string; name: string; port: number; automatic_port?: boolean; subnet: string; egress_mode: string }) {
-  return request("/api/tunnels", { method: "POST", body, idempotencyKey: newIdempotencyKey() });
+  return request<{ tunnel: { id: string } }>("/api/tunnels", { method: "POST", body, idempotencyKey: newIdempotencyKey() });
 }
 
 export function tunnelSuggestion(profile: string): Promise<{ suggestion: TunnelSuggestion }> {
@@ -219,15 +222,50 @@ export function regenerateProtocol(id: string, profile: string) {
   });
 }
 
-export function createClient(tunnelID: string, name: string, expiresAt: string, trafficLimitBytes: number | null, trafficLimitPeriod = "lifetime") {
+function relaysURL(tunnelID: string, relayID?: string) {
+  const base = `/api/tunnels/${encodeURIComponent(tunnelID)}/relays`;
+  return relayID ? `${base}/${encodeURIComponent(relayID)}` : base;
+}
+
+export function relayHealth(tunnelID: string, signal: AbortSignal) {
+  return request<{ health: Record<string, RelayHealth> }>(`${relaysURL(tunnelID)}/health`, { signal });
+}
+
+export function relayTargetSuggestion(tunnelID: string, signal: AbortSignal) {
+  return request<{ target_ipv4: string }>(`${relaysURL(tunnelID)}/suggestion`, { signal });
+}
+
+export function createRelay(tunnelID: string, body: RelaySettings) {
+  return request<{ relay: Relay }>(relaysURL(tunnelID), {
+    method: "POST", body, idempotencyKey: newIdempotencyKey(),
+  });
+}
+
+export function updateRelay(tunnelID: string, current: Relay, body: RelaySettings) {
+  return request<{ relay: Relay }>(relaysURL(tunnelID, current.id), {
+    method: "PUT", body: { ...body, expected: current }, idempotencyKey: newIdempotencyKey(),
+  });
+}
+
+export function deleteRelay(tunnelID: string, relayID: string) {
+  return request<{ ok: true }>(relaysURL(tunnelID, relayID), {
+    method: "DELETE", idempotencyKey: newIdempotencyKey(),
+  });
+}
+
+export function relayInstallCommand(tunnelID: string, relayID: string) {
+  return request<{ command: string }>(`${relaysURL(tunnelID, relayID)}/install`);
+}
+
+export function createClient(tunnelID: string, name: string, expiresAt: string, trafficLimitBytes: number | null, trafficLimitPeriod = "lifetime", relayID?: string) {
   return request<{ client: { id: string } }>("/api/clients", {
     method: "POST",
-    body: { tunnel_id: tunnelID, name, expires_at: expiresAt, traffic_limit_bytes: trafficLimitBytes, traffic_limit_period: trafficLimitBytes ? trafficLimitPeriod : "" },
+    body: { tunnel_id: tunnelID, name, expires_at: expiresAt, traffic_limit_bytes: trafficLimitBytes, traffic_limit_period: trafficLimitBytes ? trafficLimitPeriod : "", relay_id: relayID },
     idempotencyKey: newIdempotencyKey(),
   });
 }
 
-export function updateClient(id: string, body: { name: string; notes: string; expires_at: string }) {
+export function updateClient(id: string, body: { name: string; notes: string; expires_at: string; relay_id?: string }) {
   return request(`/api/clients/${encodeURIComponent(id)}/settings`, {
     method: "PATCH",
     body,
@@ -297,8 +335,9 @@ export function auditLog(): Promise<{ events: AuditEvent[] }> {
   return request("/api/audit-log?tail=100");
 }
 
-export function trafficSummary(): Promise<TrafficSummary> {
-  return request("/api/traffic-summary");
+export async function trafficSummary(): Promise<TrafficSummary> {
+  const summary = await request<TrafficSummary>("/api/traffic-summary");
+  return { ...summary, rows: summary.rows || [] };
 }
 
 export function registerWarp(): Promise<{ warp: WarpSummary }> {
@@ -327,7 +366,7 @@ export async function backup(password: string): Promise<Response> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ password }),
   });
-  if (!res.ok) throw new APIError(res.status, await errorText(res));
+  if (!res.ok) { const error = await errorDetails(res); throw new APIError(res.status, error.message, error.code); }
   return res;
 }
 
@@ -336,7 +375,7 @@ export async function restoreVerify(file: File, password: string): Promise<{ rep
   form.set("backup", file);
   form.set("password", password);
   const res = await fetch("/api/restore/verify", { method: "POST", body: form });
-  if (!res.ok) throw new APIError(res.status, await errorText(res));
+  if (!res.ok) { const error = await errorDetails(res); throw new APIError(res.status, error.message, error.code); }
   return (await res.json()) as { report: RestoreReport };
 }
 

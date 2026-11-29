@@ -37,30 +37,44 @@ make lint-actions-security
 make npm-audit
 make quality
 make ci
-make security
-make security-fast
-make docker-build
-make docker-smoke IMAGE=awg-forge:local
+git diff --check
 ```
 
-## Local UI Run
+On Linux, add `--with-deps` when installing Chromium if its system libraries are
+missing. `make ci` includes Go, shell, and browser tests, linting, and the OpenAPI
+contract check. Run `make test-shell` to check the installer, upgrade, and
+uninstall scripts separately.
 
-For local development, runtime tunnel changes usually do not need to be applied:
+Edit the frontend in `web/` and regenerate the assets embedded in the Go binary
+with `npm run ui:build`.
+
+Use the shared controls in `web/src/ui.tsx`: `SelectField` provides themed menus
+anchored to their fields; `ChoiceGroup` exposes small sets of preference options.
+Menus inside a dialog are portalled to that dialog's root, outside its scrolling
+body. Preserve form field names, keyboard selection, focus return, and Escape
+dismissal of one layer at a time. Keep the existing CSP unchanged.
+
+## Run the UI locally
 
 ```bash
-CONFIG_DIR=/private/tmp/awg-forge-dev \
+config_dir="$(mktemp -d "${TMPDIR:-/tmp}/awg-forge-dev.XXXXXX")" &&
+CONFIG_DIR="$config_dir" \
 WEBUI_HOST=127.0.0.1 \
 WEBUI_PORT=51821 \
+WEBUI_USERNAME=admin \
 PASSWORD=test \
 APPLY_CONFIG=false \
 go run ./cmd/awg-forge serve
 ```
 
-Open:
+Open <http://127.0.0.1:51821> and sign in with `admin` / `test`. The temporary
+directory isolates local test data and `APPLY_CONFIG=false` prevents changes
+to the host's tunnels.
 
-```text
-http://127.0.0.1:51821
-```
+For live frontend changes, run `npm run ui:dev` and open
+<http://127.0.0.1:51923/static/>. The dev server uses the local backend at
+`127.0.0.1:51821` by default. Set `AWG_UI_BACKEND` if the backend uses another
+address. If browser test ports are occupied, set `UI_TEST_PORT`.
 
 The standard Docker image includes the experimental AWG 3.x userspace runtime.
 For a local no-apply UI review, expose the same compiled capability explicitly:
@@ -175,11 +189,18 @@ Run the same non-privileged image smoke test used for pull requests after buildi
 ```bash
 make docker-build
 make docker-smoke IMAGE=awg-forge:local
+make docker-runtime-smoke IMAGE=awg-forge:local
+make docker-relay-smoke IMAGE=awg-forge:local
 ```
 
-Generated frontend assets under `internal/server/static/assets/` and embedded fonts are excluded from Semgrep. The source of truth is `web/src/`; generated output is verified by `npm run ui:build` and `git diff --exit-code -- internal/server/static`.
+`make security-fast` runs a smaller set of scans for local iteration. The runtime
+smoke test needs a Linux Docker engine with `/dev/net/tun`. It checks encrypted
+IPv4 traffic for all supported profiles in an isolated Docker network. Verify
+upgrades, rollbacks, and native VPN clients separately on a test deployment.
 
-## Frontend
+Prepare a reviewed candidate on a release branch and submit a PR to `master`.
+Finalize the dated changelog section and OpenAPI version after deployment
+validation. Create the signed version tag after the release commit is on `master`.
 
 `make ui-test` exercises login/logout, saved language/theme, client and tunnel forms, inline failures, maintenance views, and AWG 2.0/3.x export and QR-cache behavior. Chromium runs at desktop and mobile viewport sizes in light/dark themes with English/Russian UI. It uses real HTTP handlers and temporary data, with `APPLY_CONFIG=false`; it does not prove VPN traffic or native mobile-client interoperability.
 
@@ -234,3 +255,8 @@ success, replay and fencing. Run `make ci`, `make quality`, `make security-fast`
 `go test -race ./...`; local final-image acceptance must include real TLS/mTLS worker
 and browser behavior plus Linux-root recovery tests. Native multi-host G12 remains
 an independent release requirement.
+
+Tag CI checks ancestry and release notes. It builds the `linux/amd64` image on
+Ubuntu 26.04, runs the Docker smoke tests and Trivy, and checks UDP relay
+forwarding with the same image on Ubuntu 24.04. GitHub Release publication
+depends on successful image publication.

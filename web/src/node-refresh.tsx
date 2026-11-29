@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
 import type { Messages } from "./i18n";
 import type { NodeProjection, NodeView, RefreshRequest, RefreshStatus } from "./types";
@@ -73,12 +73,12 @@ export function NodeRefresh({ node, controllerID, view, updated, unauthorized, m
     queued: m.fleet.refreshQueued, leased: m.fleet.refreshLeased, succeeded: m.fleet.refreshSucceeded,
     conflict: m.fleet.refreshConflict, expired: m.fleet.refreshExpired, failed: m.fleet.refreshFailed, rejected: m.fleet.refreshRejected,
   }[operation.status] : "";
-  return <div class="fleet-refresh">
-    <div class="actions"><button class="button" type="button" onClick={() => void create()} disabled={busy || pending || !supported || node.status !== "online" || !view?.available || view.stale}>
+  return <div className="fleet-refresh">
+    <div className="actions"><button className="button" type="button" onClick={() => void create()} disabled={busy || pending || !supported || node.status !== "online" || !view?.available || view.stale}>
       {busy ? m.fleet.refreshing : error || operation && terminal(operation.status) && operation.status !== "succeeded" ? m.fleet.retryRefresh : m.fleet.refresh}
     </button></div>
-    {!supported && <p class="muted">{m.fleet.refreshUnsupported}</p>}
-    {(error || statusText) && <p role="status" class={`notice ${error || operation?.status !== "succeeded" ? "warn" : ""}`}>{error || statusText}</p>}
-    {operation && pending && <p class="muted"><time dateTime={operation.expires_at}>{new Date(operation.expires_at).toLocaleString(document.documentElement.lang)}</time></p>}
+    {!supported && <p className="muted">{m.fleet.refreshUnsupported}</p>}
+    {(error || statusText) && <p role="status" className={`notice ${error || operation?.status !== "succeeded" ? "warn" : ""}`}>{error || statusText}</p>}
+    {operation && pending && <p className="muted"><time dateTime={operation.expires_at}>{new Date(operation.expires_at).toLocaleString(document.documentElement.lang)}</time></p>}
   </div>;
 }

@@ -61,6 +61,7 @@ test("remote client access preserves its exact intent and fences unconfirmed con
       } }).catch(() => {});
     });
     await page.goto(origin);
+    await page.getByLabel(m.ui.username, { exact: true }).fill("admin");
     await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
     await page.route("**/api/auth/status", (route) => route.fulfill({ json: { mode: "controller" } }));
     await page.getByRole("button", { name: m.login.logIn, exact: true }).click();

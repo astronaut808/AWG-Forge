@@ -7,27 +7,26 @@
 - Added the bounded `client.enabled.set` controller operation for a selected
   enrolled node: exact-intent idempotency, atomic node state/receipt/generation
   commit, durable reconciliation and EN/RU browser status. It changes only an
-  existing client's enabled state; client create/delete and secret export remain
-  future work, and local checkpoint acceptance does not close the multi-host
-  release gate.
+  existing client's enabled state.
+- Added typed client create and delete operations and one-time client configuration export for managed nodes.
 
-- Added bounded durable `snapshot.refresh` delivery with controller SQLite leases, accepted-snapshot correlation, DB-off node execution and English/Russian selected-node refresh status. Cold restore clears operation authority; remote mutations and secret exports remain future work.
+- Added bounded durable `snapshot.refresh` delivery with controller SQLite leases, accepted-snapshot correlation, DB-off node execution and English/Russian selected-node refresh status. Cold restore clears operation authority.
 
 - Added explicit version-checked installer fresh/existing controller join and offline rebind, with private FD/hidden TTY secret input and pinned public-CA bootstrap.
 - Added minimal controller endpoint/backup/consent and Add node UI with manual comparison approval and enrollment-bound authenticated presence confirmation; unpublished builds expose public arguments without inventing release artifacts.
 - Added authenticated controller node inventory and English/Russian read-only node views with a This server/node selector, tunnel/client metadata, traffic counters, handshakes, runtime Doctor summaries and explicit connection/snapshot freshness states.
-- Added bounded outbound TLS/mTLS state snapshots for fresh DB-off and existing nodes, preserving node-local configuration authority and operational history. Remote mutations, command delivery and secret configuration exports remain future work.
+- Added bounded outbound TLS/mTLS state snapshots for fresh DB-off and existing nodes, preserving node-local configuration authority and operational history.
 
 - Added managed-node desired-state generation and epoch fencing, bounded idempotent success receipts, and startup recovery for interrupted runtime changes.
 - Added explicit controller activation with mandatory TOTP, opaque sessions, recovery codes and Linux-root offline administrator recovery.
-- Added pinned enrollment with administrator approval, mTLS presence, process-start fencing, automatic node and controller server-certificate renewal, and explicit opt-in control listeners on specific non-loopback addresses. Remote operations remain future work.
+- Added pinned enrollment with administrator approval, mTLS presence, process-start fencing, automatic node and controller server-certificate renewal, and explicit opt-in control listeners on specific non-loopback addresses.
 - Added Linux-root offline `node detach` and fresh `node rebind`, preserving local tunnels and configuration while resetting managed identity through approved enrollment.
 
 ### Changed
 
 - Centralized protocol profile registration and parameter catalogs; the browser API and Web UI now consume server-provided profile names and experimental status instead of maintaining independent profile tables.
-- Updated the Go toolchain to `1.26.9` and the SQLite driver to `1.60.1` with its required `libc` `1.77.1`; refreshed compatible Go and frontend dependencies.
-- Pinned Node.js `24.21.0` for CI, updated build and security tooling, and added weekly Dependabot updates for npm dependencies and Docker images; all Dependabot version updates now target `develop`.
+- Retained parallel Go and UI checks and targeted Dependabot version updates to `develop`.
+- Combined relay and managed-node state in schema v5. The new build can read both v4 variants; downgrading requires a backup made before the upgrade.
 
 ### Fixed
 
@@ -44,6 +43,114 @@
 - Keep enrolled nodes locally manageable while making the node the sole commit authority: Web UI, CLI, autonomous policy, and future controller transactions are serialized across processes; successful `state.json` tunnel, client, protocol, WARP, automatic repair, and traffic-limit enforcement changes advance `desired_generation`, so the controller can refresh from the node and stale remote operations fail instead of overwriting newer local state.
 - Controller backups include protected identity and a verified SQLite snapshot; cold restore disables control and atomically invalidates archived browser and node authority without erasing registry history. Administrator recovery never restores node access.
 - Identity rotation and local recovery use private atomic journals, exact generation cleanup and fail-closed startup fencing; offline node retirement does not revoke credentials copied to another machine.
+
+## v0.21.2 - 2026-11-27
+
+### Changed
+
+- Refresh SQLite, Go and frontend dependencies, base images, and CI tools. Verify Go module manifests and checksums in CI.
+- Download the UDP relay installer from `master` in the Web UI command and select the relay image by release version.
+
+### Fixed
+
+- Recover WARP after container recreation and remove stale routing rules and routes owned by AWG-Forge while preserving unrelated host policy.
+- Roll back managed upgrades when required WARP fails to start. Account for a confirmed pre-existing WARP outage and skip WARP policy snapshots and cleanup when runtime apply is disabled in the replacement container.
+- Preserve the destination IPv4 when the bundled AmneziaWG runtime handles UDP GRO, so UDP relays can forward replies from a secondary exit address. Add `relay diagnose` to check for a possible reply source mismatch.
+
+### Security
+
+- Update the bundled `amneziawg-go` runtime to `08fe3d33bbb1` for upstream fixes to CPS length validation, junk packet size ranges, and concurrent CPS updates. [Upstream commit](https://github.com/amnezia-vpn/amneziawg-go/commit/08fe3d33bbb116be09a6183d02609311b8b0c9e8)
+- Run WARP with the bundled AmneziaWG userspace backend and validate optional junk sizes, CPS syntax, and UAPI line lengths before import, backup restore, and runtime apply.
+- Hosts that use the AmneziaWG kernel module need version `v3.1.20261113-02` or newer. Update the host module separately. [GHSA-xw5v-mhq7-h2w7](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module/security/advisories/GHSA-xw5v-mhq7-h2w7)
+- Apply Debian's `libzstd1` security update in the runtime image. [DSA-6657-1](https://security-tracker.debian.org/tracker/DSA-6657-1)
+
+### Upgrading
+
+- Reimport a compatible WARP configuration before upgrading if any `I1`–`I5` signature contains the kernel-only `<c>` tag. WARP uses IPv4 routing table `51821` with protocol `242` for its managed rules and routes. See the [upgrade guide](docs/en/quick-install.md#upgrade).
+
+## v0.21.1 - 2026-11-16
+
+### Changed
+
+- Show assigned UDP relays in client rows and the relay count in the tunnel tab.
+- Replace overview traffic bars with totals for today, 7 days, and 30 days.
+- Batch tunnel status reads and reuse firewall chain listings during a check.
+
+### Fixed
+
+- Align client table headers with their columns across the overview, client list, and tunnel details.
+- Refresh firewall chain listings before reporting missing or conflicting managed rules.
+
+## v0.21.0 - 2026-11-15
+
+### Added
+
+- Add transparent UDP relays for AWG tunnels on Ubuntu 24.04 LTS and 26.04 LTS x86_64 relay hosts. CI verifies relay forwarding on both versions. Installation and removal were also verified in an Ubuntu 24.04.5 LTS x86_64 VM. Support for relay hosts on CentOS Stream and RHEL is deferred. Existing AWG-Forge platform support continues to apply to the exit server.
+
+### Changed
+
+- Update Mantine to 9.7.5 and Vite to 8.3.8, and rebuild the embedded Web UI.
+- Refresh the Debian 13 base images and the GitHub Actions used for artifact upload and registry login.
+
+### Security
+
+- Update the development dependencies Hono to 4.13.18 and `@hono/node-server` to 2.1.8.
+
+### Upgrading
+
+- The state schema is now v4 to protect client relay assignments. v0.21.0 restores v3 backups and creates v4 backups. For a manual rollback, stop the service, save a copy of the v4 data directory, and restore the pre-upgrade v3 backup before starting v0.20.0. A clean v0.20.0 installation is also possible.
+
+## v0.20.0 - 2026-11-12
+
+### Added
+
+- Allow `IMAGE` to select a version tag or digest for a single managed `install.sh upgrade` while preserving the image configured in Compose.
+- Add a configurable Web UI username via `WEBUI_USERNAME`. Existing installations keep their password and default to `admin`. Password-only browser API requests remain compatible with the default username.
+- Add an optional server display name stored in `state.json` without changing client endpoints. Thanks to [@rblashchuk](https://github.com/rblashchuk) for the original contribution in [#132](https://github.com/astronaut808/AWG-Forge/pull/132).
+- Offer experimental AmneziaWG 3.x when creating the first tunnel with the installer. AmneziaWG 2.0 remains the default.
+
+### Changed
+
+- Redesign the Web UI with a server overview, dedicated tunnel, client, traffic, and maintenance views, and responsive layouts in both themes and languages.
+- Let operators choose the tunnel when creating a client and open `.conf`, both QR formats, and `vpn://` from one Connect dialog.
+- Refresh the project logo and serve the new tab icon as a versioned PNG.
+- Shorten the English and Russian READMEs and link to the detailed installation, upgrade, and uninstall guides.
+- Refresh Go to 1.27.4, SQLite, Go modules, frontend packages, CI tools, and pinned GitHub Actions. Build runtime images on Debian 13 (trixie).
+- Track npm and Docker updates alongside Go and Actions in Dependabot.
+
+### Fixed
+
+- Replace OS-dependent select menus with consistently anchored, themed lists across forms and filters. Use visible theme/language choices in a compact settings dialog, correct shared dialog alignment, and preserve nested menu dismissal.
+
+- Group browser appearance preferences in one accessible dialog, keep navigation height stable, and prevent responsive client data and tables from overflowing. Align native filters across browsers and restore each section's scroll position.
+- Restore focus to the appearance dialog's trigger after dismissal in Safari.
+
+- Preserve opened Web UI sections and loaded traffic during sidebar navigation; pause hidden subscriptions and keep browser history working without document navigation.
+- Preserve the selected tunnel and unsaved client form when a tunnel creation request finishes after the user has moved on.
+- Show the effective endpoints of configured tunnels in Support.
+
+- Return entries already moved during a failed restore staging operation. Report cleanup failures separately after a successful restore.
+- Validate the running container, effective Compose service, image defaults, and host mount layout before managed upgrades. Serialize installation mutations, pin the inspected target image, require stable HTTP/HTTPS readiness and the migrated SQLite schema, and retain recovery information on failed rollback.
+- Preserve the existing Compose project through a stable installation symlink and verify that the live container uses the data directory being backed up. Resolve interpolated `env_file` paths on supported Compose versions and report unsupported versions before stopping the service.
+- Abort the upgrade and restart the previous container when the backup fails. Stage rollback data before replacing the working copy, and scope container recovery to the AWG-Forge service.
+- Record the previous image ID in the upgrade backup for manual recovery if automatic rollback fails.
+- Remove duplicate controls for protocol regeneration, traffic retry, and creating the first tunnel. Preserve keyboard focus and QR retry in nested dialogs.
+- Preserve the browser host in the Vite proxy for authenticated requests and allow a separate local backend port.
+
+### Security
+
+- Refresh the runtime image's existing zlib package to include available Debian security fixes.
+- Refresh APT and its existing library in the runtime image for Debian's CVE-2026-109518 fix.
+- Require `PASSWORD` on every Web UI bind except a literal loopback IP with trusted proxy headers disabled, including explicit IPv4/IPv6 addresses and hostnames.
+- Gate image publication on smoke tests, encrypted traffic checks for all profiles, and blocking OS/library Trivy scans of the transferred build. Publish the GitHub Release after the image succeeds, and require the tagged commit to be reachable from `master`.
+- Include npm development dependencies in the blocking Trivy checks and scan current tracked/nonignored untracked source for secrets in addition to Git history.
+- Remove the obsolete adm-zip override and resolve patched transitive frontend tooling dependencies.
+- Apply one reproducible dependency-only patch to the pinned Linux AmneziaWG daemon in both Docker and vulnerability checks, with an import guard for unshipped SDK packages.
+- Verify actual encrypted traffic and restart for all four profiles in disposable Docker network namespaces.
+
+### Upgrading
+
+Use the [upgrade guide in English](https://github.com/astronaut808/AWG-Forge/blob/v0.20.0/docs/en/quick-install.md#upgrade) or [Russian](https://github.com/astronaut808/AWG-Forge/blob/v0.20.0/docs/ru/quick-install.md#обновление). Update Docker Compose before running the managed upgrade if you are on 2.24.0 or 2.25.0.
 
 ## v0.19.1 - 2026-10-09
 

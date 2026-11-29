@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM --platform=$BUILDPLATFORM golang:1.26.9-bookworm AS forge-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS forge-builder
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
@@ -14,7 +14,7 @@ RUN . ./build/amneziawg.refs \
   -ldflags="-s -w -X github.com/astronaut808/awg-forge/internal/buildinfo.Version=$AWG_FORGE_VERSION -X github.com/astronaut808/awg-forge/internal/buildinfo.Commit=$AWG_FORGE_COMMIT -X github.com/astronaut808/awg-forge/internal/buildinfo.AmneziaWGGoRef=$AMNEZIAWG_GO_REF -X github.com/astronaut808/awg-forge/internal/buildinfo.AmneziaWGToolsRef=$AMNEZIAWG_TOOLS_REF -X github.com/astronaut808/awg-forge/internal/buildinfo.AWG3Runtime=true" \
   -o /out/awg-forge ./cmd/awg-forge
 
-FROM golang:1.26.9-bookworm AS awg-go-builder
+FROM golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS awg-go-builder
 RUN apt-get update && apt-get install -y --no-install-recommends git make ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY build/amneziawg.refs /tmp/amneziawg.refs
@@ -22,9 +22,15 @@ RUN . /tmp/amneziawg.refs \
   && git init . && git remote add origin https://github.com/amnezia-vpn/amneziawg-go \
   && git fetch --depth=1 origin "$AMNEZIAWG_GO_REF" \
   && git checkout --detach FETCH_HEAD
-RUN make && cp amneziawg-go /out-amneziawg-go
+COPY build/amneziawg.refs /tmp/awg-forge/build/amneziawg.refs
+COPY build/patches/amneziawg-go-dependencies.patch /tmp/awg-forge/build/patches/amneziawg-go-dependencies.patch
+COPY build/patches/amneziawg-go-gro-packet-info.patch /tmp/awg-forge/build/patches/amneziawg-go-gro-packet-info.patch
+COPY scripts/prepare-amneziawg-runtime.sh /tmp/awg-forge/scripts/prepare-amneziawg-runtime.sh
+RUN bash /tmp/awg-forge/scripts/prepare-amneziawg-runtime.sh /src \
+  && GOWORK=off GOFLAGS=-mod=readonly go test ./conn -run '^Test_splitCoalescedMessages' \
+  && GOWORK=off GOFLAGS=-mod=readonly make && cp amneziawg-go /out-amneziawg-go
 
-FROM debian:bookworm AS tools-builder
+FROM debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6 AS tools-builder
 RUN apt-get update && apt-get install -y --no-install-recommends git make gcc libc6-dev pkg-config ca-certificates patch && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY build/amneziawg.refs /tmp/amneziawg.refs
@@ -37,11 +43,16 @@ RUN patch -p1 < /tmp/awg-quick-force-userspace.patch \
   && make -C src WITH_WGQUICK=yes WITH_SYSTEMDUNITS=no WITH_BASHCOMPLETION=no \
   && make -C src install WITH_WGQUICK=yes WITH_SYSTEMDUNITS=no WITH_BASHCOMPLETION=no DESTDIR=/out PREFIX=/usr
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG AWG_FORGE_VERSION=dev
 ARG AWG_FORGE_COMMIT=unknown
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates dumb-init iproute2 iptables nftables procps openresolv libpcre2-8-0 perl-base \
+    apt bash ca-certificates conntrack dumb-init iproute2 iptables nftables procps openresolv libpcre2-8-0 perl-base util-linux zlib1g \
+  && rm -rf /var/lib/apt/lists/*
+
+# The pinned Debian base still needs the DSA-6657-1 security update.
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+  && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
   && rm -rf /var/lib/apt/lists/*
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -50,8 +61,8 @@ COPY --from=forge-builder /out/awg-forge /usr/local/bin/awg-forge
 COPY --from=awg-go-builder /out-amneziawg-go /usr/local/bin/amneziawg-go
 COPY --from=tools-builder /out/usr/bin/awg /usr/local/bin/awg
 COPY --from=tools-builder /out/usr/bin/awg-quick /usr/local/bin/awg-quick
-COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+COPY scripts/docker-entrypoint.sh scripts/udp-relay.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh /usr/local/bin/udp-relay.sh \
   && iptables -V | grep -q nf_tables
 LABEL org.opencontainers.image.title="awg-forge" \
       org.opencontainers.image.version=$AWG_FORGE_VERSION \
