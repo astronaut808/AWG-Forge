@@ -86,6 +86,9 @@ func Serve(cfg config.Config, service *app.Service, tlsRuntime webtls.Runtime, c
 }
 
 func ServeContext(ctx context.Context, cfg config.Config, service *app.Service, tlsRuntime webtls.Runtime, controllerAuth *controlauth.Service) (result error) {
+	if err := cfg.ValidateWebUIAuth(); err != nil {
+		return err
+	}
 	secret, err := service.SessionSecretContext(ctx)
 	if err != nil {
 		return err
@@ -137,6 +140,15 @@ func ServeContext(ctx context.Context, cfg config.Config, service *app.Service, 
 
 	go enforceExpiredClients(ctx, service)
 	go collectTrafficHistory(ctx, cfg, service)
+	relayChecksDone := make(chan struct{})
+	go func() {
+		defer close(relayChecksDone)
+		service.RunRelayChecks(serverContext)
+	}()
+	defer func() {
+		stopServer()
+		<-relayChecksDone
+	}()
 	service.RuntimeLog().Info(context.Background(), "server", "server.workers.started", "runtime workers started", map[string]any{
 		"expiration_enforcement": true,
 		"traffic_history":        cfg.DatabaseMode == sqldb.ModeSQLite && cfg.ApplyConfig,
@@ -449,7 +461,13 @@ func (w *web) loginAPI(rw http.ResponseWriter, r *http.Request) {
 		writeError(rw, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
-	if subtleCompare(req.Password, w.cfg.Password) {
+	username := config.DefaultWebUIUsername
+	if req.Username != nil {
+		username = *req.Username
+	}
+	usernameMatches := subtleCompare(username, w.cfg.WebUIUsernameOrDefault())
+	passwordMatches := subtleCompare(req.Password, w.cfg.Password)
+	if usernameMatches && passwordMatches {
 		w.setSession(rw, r)
 		w.audit("info", "login.succeeded", "login succeeded", w.loginAuditFields(r), nil)
 		writeJSON(rw, http.StatusOK, map[string]any{"ok": true})
@@ -870,6 +888,8 @@ func (w *web) tunnelAPI(rw http.ResponseWriter, r *http.Request) {
 	}
 	id, action := parts[0], parts[1]
 	switch action {
+	case "relays":
+		w.tunnelRelaysAPI(rw, r, id, parts[2:])
 	case "settings":
 		w.updateTunnelSettingsAPI(rw, r, id)
 	case "delete":
@@ -1047,7 +1067,7 @@ func (w *web) clientsAPI(rw http.ResponseWriter, r *http.Request) {
 				return http.StatusBadRequest, errorPayload("traffic limit database unavailable")
 			}
 		}
-		options := app.ClientCreateOptions{ExpiresAt: expiresAt}
+		options := app.ClientCreateOptions{ExpiresAt: expiresAt, RelayID: req.RelayID}
 		limitPersistFailed := false
 		if hasLimit {
 			options.Persist = func(client config.Client) error {
@@ -1125,7 +1145,7 @@ func (w *web) updateClientSettingsAPI(rw http.ResponseWriter, r *http.Request, i
 			w.audit("warn", "client.settings.rejected", "client settings request rejected", map[string]any{"client_id": id, "client_name": req.Name, "reason": "invalid expires_at"}, err)
 			return http.StatusBadRequest, errorPayload("invalid expires_at")
 		}
-		client, err := w.service.UpdateClientSettingsWithOptions(id, app.ClientSettingsUpdate{Name: req.Name, Notes: req.Notes, ExpiresAt: expiresAt})
+		client, err := w.service.UpdateClientSettingsWithOptions(id, app.ClientSettingsUpdate{Name: req.Name, Notes: req.Notes, ExpiresAt: expiresAt, RelayID: req.RelayID})
 		if err != nil {
 			w.audit("warn", "client.settings.rejected", "client settings request rejected", map[string]any{"client_id": id, "client_name": req.Name}, err)
 			return mutationErrorStatus(err, http.StatusBadRequest), operationErrorPayload("client_settings_update_failed", "failed to update client settings")
@@ -1261,7 +1281,7 @@ func (w *web) clientQRAPI(rw http.ResponseWriter, r *http.Request, id string) {
 		writeError(rw, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	ctx, err := w.service.ClientExportContext(id)
+	ctx, err := w.service.PreviewClientExport(id)
 	if err != nil {
 		writeClientExportError(rw, r)
 		return
@@ -1275,7 +1295,9 @@ func (w *web) clientQRAPI(rw http.ResponseWriter, r *http.Request, id string) {
 	w.audit("info", "client.qr.viewed", "client config QR viewed", map[string]any{"client_id": id}, nil)
 	if err := writeQRCodePNG(rw, code, configFilename(ctx.Client)+".png"); err != nil {
 		w.audit("warn", "client.qr.write_failed", "client QR response write failed", map[string]any{"client_id": id}, err)
+		return
 	}
+	w.service.RecordClientExport(ctx)
 }
 
 func (w *web) clientAmneziaVPNQRAPI(rw http.ResponseWriter, r *http.Request, id string) {
@@ -1283,7 +1305,7 @@ func (w *web) clientAmneziaVPNQRAPI(rw http.ResponseWriter, r *http.Request, id 
 		writeError(rw, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	ctx, err := w.service.ClientExportContext(id)
+	ctx, err := w.service.PreviewClientExport(id)
 	if err != nil {
 		writeClientExportError(rw, r)
 		return
@@ -1312,7 +1334,9 @@ func (w *web) clientAmneziaVPNQRAPI(rw http.ResponseWriter, r *http.Request, id 
 	rw.Header().Set("X-QR-Chunks", "1")
 	if err := writeQRCodePNG(rw, code, fmt.Sprintf("%s-amneziavpn.png", configFilename(ctx.Client))); err != nil {
 		w.audit("warn", "client.amneziavpn_qr.write_failed", "client AmneziaVPN QR response write failed", map[string]any{"client_id": id}, err)
+		return
 	}
+	w.service.RecordClientExport(ctx)
 }
 
 func (w *web) clientAmneziaVPNQRSeriesAPI(rw http.ResponseWriter, r *http.Request, id string) {
@@ -1320,7 +1344,7 @@ func (w *web) clientAmneziaVPNQRSeriesAPI(rw http.ResponseWriter, r *http.Reques
 		writeError(rw, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, err := w.service.ClientExportContext(id); err != nil {
+	if _, err := w.service.PreviewClientExport(id); err != nil {
 		writeClientExportError(rw, r)
 		return
 	}
@@ -1428,9 +1452,9 @@ func (w *web) publicState(ctx context.Context, state config.State) map[string]an
 	firewallReport, firewallErr := w.service.FirewallCheck()
 	state, runtime := w.service.ClientRuntimeSnapshot(state)
 	traffic := w.clientTrafficSummary(ctx, state)
+	statuses, _ := w.service.TunnelStatuses(state.Tunnels)
 	for _, tunnel := range state.Tunnels {
-		status, _ := w.service.TunnelStatusByID(tunnel.ID)
-		tunnels = append(tunnels, publicTunnelWithFirewall(tunnel, status, firewallSummaryForTunnel(tunnel, firewallReport, firewallErr), runtime[tunnel.ID], traffic[tunnel.ID]))
+		tunnels = append(tunnels, publicTunnelWithFirewall(tunnel, statuses[tunnel.ID], firewallSummaryForTunnel(tunnel, firewallReport, firewallErr), runtime[tunnel.ID], traffic[tunnel.ID]))
 	}
 	return map[string]any{
 		"authenticated":       true,

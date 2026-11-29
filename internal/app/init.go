@@ -246,6 +246,9 @@ func validateInitialTunnelOptions(options InitOptions, spec tunnelSpec) error {
 }
 
 func (s *Service) repairLoadedState(state config.State) (config.State, error) {
+	if err := config.ValidateRelays(state); err != nil {
+		return config.State{}, err
+	}
 	originalState, err := cloneState(state)
 	if err != nil {
 		return config.State{}, fmt.Errorf("clone state before repair: %w", err)
@@ -265,9 +268,9 @@ func (s *Service) repairLoadedState(state config.State) (config.State, error) {
 	if err := validateStateMode(state); err != nil {
 		return config.State{}, err
 	}
-	if state.SchemaVersion < config.CurrentStateSchemaVersion {
+	schemaChanged := state.SchemaVersion < config.CurrentStateSchemaVersion
+	if schemaChanged {
 		state.SchemaVersion = config.CurrentStateSchemaVersion
-		changed = true
 	}
 	if state.Warp.InterfaceName == "" {
 		state.Warp.InterfaceName = "warp0"
@@ -343,7 +346,7 @@ func (s *Service) repairLoadedState(state config.State) (config.State, error) {
 			protocolRepaired = true
 		}
 	}
-	if changed || serverNameChanged {
+	if changed || serverNameChanged || schemaChanged {
 		state.UpdatedAt = time.Now().UTC()
 		if protocolRepaired {
 			if _, err := s.store.BackupState(originalState, "repair-protocol-params"); err != nil {

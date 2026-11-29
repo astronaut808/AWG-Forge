@@ -65,10 +65,6 @@ func (s Store) ControllerActivationJournalPath() string {
 func (s Store) TunnelDir(tunnel string) string {
 	return filepath.Join(s.dir, "tunnels", tunnel)
 }
-func (s Store) ClientsDir(tunnel string) string {
-	return filepath.Join(s.TunnelDir(tunnel), "clients")
-}
-
 func (s Store) safeTunnelDir(tunnel string) (string, error) {
 	tunnel, err := safePathComponent("tunnel", tunnel)
 	if err != nil {
@@ -96,6 +92,9 @@ func (s Store) Load() (config.State, error) {
 	var state config.State
 	if err := json.Unmarshal(b, &state); err != nil {
 		return config.State{}, err
+	}
+	if state.SchemaVersion > config.CurrentStateSchemaVersion {
+		return config.State{}, fmt.Errorf("state schema %d is newer than supported schema %d", state.SchemaVersion, config.CurrentStateSchemaVersion)
 	}
 	return state, nil
 }

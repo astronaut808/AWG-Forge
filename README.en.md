@@ -2,29 +2,27 @@
 
 [README на русском](README.md)
 
-Manage AmneziaWG on your own server: Web UI, CLI, and VPN runtime in one Docker image.
+Manage AmneziaWG on your own server. One Docker image includes the web interface, CLI, and tools to run tunnels.
 
-![AWG-Forge dashboard](docs/assets/awg-forge-dashboard.jpg)
+![AWG-Forge dashboard in dark and light themes with demo data](docs/assets/awg-forge-dashboard.jpg)
 
 ## Features
 
-- **Multiple tunnels on one VPS:** separate AmneziaWG profiles, ports, and subnets.
-- **Routing per tunnel:** IPv4 traffic through the server or Cloudflare WARP.
-- **Clients and imports:** access management, expiration, and traffic limits; `.conf`, QR codes, and `vpn://`.
-- **Monitoring:** clients' last connection, traffic counters, and history.
-- **Panel access:** SSH tunnel or HTTPS — your own certificates, automatic domain/IP certificates, or a reverse proxy.
-- **Encrypted backups:** creation and verification in the panel, restoration through the CLI.
-- **Diagnostics and maintenance:** Doctor, firewall repair, audit log, and support bundles without secrets.
-- **Installation and upgrades:** an interactive script with dependency preparation and checks.
-- **Controller and nodes (`develop`):** MFA login and read-only monitoring of connected servers.
+- **Multiple tunnels on one VPS.** Each tunnel has its own AmneziaWG profile, UDP port, subnet, and connection settings.
+- **Transparent UDP relay.** Route selected clients through a separate relay host that forwards encrypted packets to their tunnel.
+- **IPv4 routing.** Choose direct server egress or Cloudflare WARP for each tunnel.
+- **Client management.** Enable or disable clients, set expiration dates, and configure traffic limits. Export `.conf` files, AmneziaWG or AmneziaVPN QR codes, and `vpn://` links.
+- **Monitoring.** View last handshakes, counters, and traffic history. History and limits require SQLite.
+- **Panel access.** Use an SSH tunnel or HTTPS with your own certificate, an automatic certificate for a domain or public IP, or a reverse proxy.
+- **Maintenance.** Run Doctor, repair managed firewall rules, review the audit log, and export a support bundle without secrets.
+- **Encrypted backups.** Create and verify backups in the panel and restore them through the CLI.
+- **Controller and nodes.** MFA login and read-only monitoring of connected servers.
 
-AmneziaWG 2.0 is the default. AWG 3.x is experimental;
-see the [profile matrix](docs/en/protocol-matrix.md) for compatibility and limitations.
-Traffic history and limits require SQLite. The panel binds only to a local address by default.
+Supported profiles include Legacy / 1.0, 1.5, and 2.0. New installations use AmneziaWG 2.0 by default. AWG 3.x is experimental. [Compatibility matrix](docs/en/protocol-matrix.md)
 
-## Quick Install
+## Quick install
 
-On a Linux/VPS server (x86_64):
+Installation requires an x86_64 Linux server or VPS with `/dev/net/tun` available.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/astronaut808/awg-forge/master/install.sh -o install.sh
@@ -32,14 +30,22 @@ chmod +x install.sh
 sudo ./install.sh
 ```
 
-The installer prepares dependencies, creates the first tunnel, and prints the password
-and panel access command. See [requirements and next steps](docs/en/quick-install.md).
+The installer offers to prepare missing dependencies, creates the first tunnel, and prints the password and the command to access the panel. [Requirements and post-install steps](docs/en/quick-install.md)
 
-An optional server name can be set with `SERVER_NAME` or `init --server-name` and edited in the local Web UI header. See [configuration](docs/en/configuration.md).
+The panel listens on `127.0.0.1:51821` by default. Open an SSH tunnel from your computer. Replace `user@server` with your username and server address.
+
+```bash
+ssh -L 51821:127.0.0.1:51821 user@server
+```
+
+Then open [the panel in your browser](http://127.0.0.1:51821) and enter the password printed by the installer.
+
+The panel supports a separate server display name. It is saved in `state.json` and does not change client connection endpoints.
 
 ## Documentation
 
-- [Setup and manual installation](docs/en/setup.md)
+- [Transparent UDP relay](docs/en/udp-relay.md)
+- [Manual installation and startup](docs/en/setup.md)
 - [Upgrade](docs/en/quick-install.md#upgrade) · [Uninstall](docs/en/quick-install.md#uninstall)
 - [Configuration, Web UI, CLI, and diagnostics](docs/en/README.md)
 - [Development](docs/en/development.md) · [Contributing](CONTRIBUTING.md)
@@ -52,9 +58,7 @@ An optional server name can be set with `SERVER_NAME` or `init --server-name` an
 
 ## Project independence
 
-AWG-Forge is an independent open-source project, not affiliated with Amnezia.org
-or developed or supported by the Amnezia team. The AmneziaWG name describes
-compatibility with the protocol and tooling.
+AWG-Forge is an independent open-source project. It is not affiliated with Amnezia.org and is not developed or supported by the Amnezia team. The AmneziaWG name describes compatibility with the protocol and tools.
 
 ## License
 

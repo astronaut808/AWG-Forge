@@ -83,6 +83,34 @@ func TestClientConfigExportPureNodeRenderAndFences(t *testing.T) {
 			t.Fatal("node fence", field)
 		}
 	}
+	relay, err := svc.SaveRelay(tunnel.ID, "", config.Relay{
+		Name: "Edge", Host: "edge.example.com", Port: 40123, TargetIPv4: "192.0.2.20",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpdateClientSettingsWithOptions(client.ID, ClientSettingsUpdate{
+		Name: client.Name, RelayID: &relay.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := svc.store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := current.ManagedNode.DesiredGeneration; got != d.Request.Generation+2 {
+		t.Fatalf("relay mutations left desired generation at %d, want %d", got, d.Request.Generation+2)
+	}
+	if value, err := svc.RenderNodeClientConfig(context.Background(), connection, d); err == nil || len(value) != 0 {
+		t.Fatal("authorized export still accepted after relay assignment")
+	}
+	d.Request.Generation = current.ManagedNode.DesiredGeneration
+	d.Authority.Generation = current.ManagedNode.DesiredGeneration
+	value, err = svc.RenderNodeClientConfig(context.Background(), connection, d)
+	if err != nil || !bytes.Contains(value, []byte("Endpoint = edge.example.com:40123\n")) {
+		t.Fatal("current export did not use the assigned relay", err)
+	}
+	clear(value)
 	next := New(svc.cfg)
 	if _, err := next.StartManagedNodeBoot(); err != nil {
 		t.Fatal(err)

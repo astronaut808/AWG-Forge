@@ -61,13 +61,15 @@ type Service struct {
 	controlLifetime       atomic.Pointer[controlRuntimeOwner] // Cancellation access without Service.mu.
 	controlEnable         *controlEnableAuthorization
 	clientConfigExports   clientConfigExportStore
+	relayChecks           relayChecks
 }
 
 type runtimeOperations struct {
-	applyTunnel    func(config.Tunnel) error
-	removeTunnel   func(config.Tunnel) error
-	reconcileWarp  func(config.State) error
-	repairFirewall func(config.Config, config.State) (firewall.Report, error)
+	applyTunnel       func(config.Tunnel) error
+	removeTunnel      func(config.Tunnel) error
+	reconcileWarp     func(config.State) error
+	managedRelayPorts func() (map[int]bool, error)
+	repairFirewall    func(config.Config, config.State) (firewall.Report, error)
 }
 
 type TunnelStatus struct {
@@ -161,6 +163,7 @@ func NewWithRuntimeLog(cfg config.Config, runtimeLog *observability.Logger) *Ser
 		repairFirewall: func(cfg config.Config, state config.State) (firewall.Report, error) {
 			return firewall.Repair(cfg, state, firewall.IPTablesRunner{})
 		},
+		managedRelayPorts: managedRelayPorts,
 	}
 	return service
 }
@@ -538,17 +541,6 @@ func (s *Service) rollbackRuntimeAndWarp(previous config.State, tunnelID string,
 	return errors.Join(runtimeErr, warpErr)
 }
 
-func (s *Service) UpdateProtocol(profileID string, params config.ProtocolParams) error {
-	state, err := s.Init()
-	if err != nil {
-		return err
-	}
-	if len(state.Tunnels) == 0 {
-		return errors.New("no tunnels configured")
-	}
-	return s.UpdateTunnelProtocol(state.Tunnels[0].ID, profileID, params)
-}
-
 func (s *Service) UpdateTunnelProtocol(tunnelID, profileID string, params config.ProtocolParams) error {
 	return s.updateTunnelProtocol(tunnelID, profileID, params, false)
 }
@@ -623,17 +615,6 @@ func (s *Service) updateTunnelProtocol(tunnelID, profileID string, params config
 	}
 	s.log("info", "tunnel.protocol.updated", "protocol settings updated", tunnelAuditFields(state.Tunnels[idx]), nil)
 	return nil
-}
-
-func (s *Service) RegenerateProtocol(profileID string) error {
-	state, err := s.Init()
-	if err != nil {
-		return err
-	}
-	if len(state.Tunnels) == 0 {
-		return errors.New("no tunnels configured")
-	}
-	return s.RegenerateTunnelProtocol(state.Tunnels[0].ID, profileID)
 }
 
 func (s *Service) RegenerateTunnelProtocol(tunnelID, profileID string) error {

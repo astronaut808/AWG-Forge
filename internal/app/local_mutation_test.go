@@ -266,6 +266,14 @@ func TestManagedNodeLocalMutationRejectsGenerationExhaustion(t *testing.T) {
 	if err := service.SetClientEnabled(clientID, false); !errors.Is(err, ErrDesiredGenerationExhausted) {
 		t.Fatalf("error = %v, want %v", err, ErrDesiredGenerationExhausted)
 	}
+	service.cfg.ApplyConfig = true
+	service.runtimeOps.reconcileWarp = func(config.State) error {
+		t.Fatal("WARP runtime reached after exhausting desired generation")
+		return nil
+	}
+	if err := service.DeleteWarpConfig(context.Background()); !errors.Is(err, ErrDesiredGenerationExhausted) {
+		t.Fatalf("delete WARP error = %v, want %v", err, ErrDesiredGenerationExhausted)
+	}
 	assertStateEqual(t, service, state)
 }
 

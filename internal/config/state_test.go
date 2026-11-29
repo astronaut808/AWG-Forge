@@ -22,7 +22,7 @@ func TestLegacyControllerStateOmitsOptionalControlIdentity(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"schema_version":4,"mode":"controller","controller":{"controller_id":"11111111-1111-4111-8111-111111111111","activated_at":"2026-09-26T00:00:00Z"}}`), &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.Controller == nil || state.Controller.Control != nil || state.SchemaVersion != CurrentStateSchemaVersion {
+	if state.Controller == nil || state.Controller.Control != nil || state.SchemaVersion != 4 {
 		t.Fatalf("legacy controller state changed meaning: %#v", state.Controller)
 	}
 	encoded, err := json.Marshal(state)

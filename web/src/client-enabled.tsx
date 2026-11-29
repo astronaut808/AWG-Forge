@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
 import type { Messages } from "./i18n";
 import type { ClientEnabledRequest, ClientOperationStatus, NodeProjection, NodeView } from "./types";
@@ -81,13 +81,13 @@ export function ClientEnabled({ node, controllerID, view, updated, unauthorized,
   }
   if (!choices.length && !operation && !intent.current && !error && !confirmation) return null;
   const text = operation ? { queued: m.fleet.clientQueued, leased: m.fleet.clientApplying, reconciling: m.fleet.clientReconciling, succeeded: m.fleet.clientCommitted, conflict: m.fleet.refreshConflict, failed: m.fleet.clientFailed, expired: m.fleet.clientExpired, rejected: m.fleet.clientRejected }[operation.status] : "";
-  return <section class="stack" aria-label={m.fleet.clientAccess}>
+  return <section className="stack" aria-label={m.fleet.clientAccess}>
     <label>{m.fleet.clientAccess}<select aria-label={m.fleet.clientAccess} value={selected?.key || ""} disabled={busy || inProgress || Boolean(intent.current)} onChange={(e) => { setTarget(e.currentTarget.value); setConfirmation(null); }}>
       {choices.map((c) => <option value={c.key} key={c.key}>{c.name}</option>)}
     </select></label>
-    {!supported && <p class="muted">{m.fleet.clientUnsupported}</p>}
-    {confirmation ? <div class="notice warn"><p>{confirmation.nodeName} · {confirmation.name} · {confirmation.request.enabled ? m.fleet.clientEnable : m.fleet.clientDisable}</p><p>{m.fleet.clientImpact}</p><div class="actions"><button class="button" type="button" disabled={disabled} onClick={() => void create()}>{m.fleet.clientConfirm}</button><button class="button" type="button" onClick={() => setConfirmation(null)}>{m.fleet.clientCancel}</button></div></div>
-      : <button class="button" type="button" disabled={disabled} onClick={() => intent.current ? void create() : confirm()}>{intent.current ? m.fleet.clientRetry : selected?.enabled ? m.fleet.clientDisable : m.fleet.clientEnable}</button>}
-    {(error || text) && <p role="status" class={`notice ${error || operation?.status !== "succeeded" ? "warn" : ""}`}>{error || text}</p>}
+    {!supported && <p className="muted">{m.fleet.clientUnsupported}</p>}
+    {confirmation ? <div className="notice warn"><p>{confirmation.nodeName} · {confirmation.name} · {confirmation.request.enabled ? m.fleet.clientEnable : m.fleet.clientDisable}</p><p>{m.fleet.clientImpact}</p><div className="actions"><button className="button" type="button" disabled={disabled} onClick={() => void create()}>{m.fleet.clientConfirm}</button><button className="button" type="button" onClick={() => setConfirmation(null)}>{m.fleet.clientCancel}</button></div></div>
+      : <button className="button" type="button" disabled={disabled} onClick={() => intent.current ? void create() : confirm()}>{intent.current ? m.fleet.clientRetry : selected?.enabled ? m.fleet.clientDisable : m.fleet.clientEnable}</button>}
+    {(error || text) && <p role="status" className={`notice ${error || operation?.status !== "succeeded" ? "warn" : ""}`}>{error || text}</p>}
   </section>;
 }

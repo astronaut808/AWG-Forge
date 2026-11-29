@@ -3,7 +3,7 @@
 [`api/openapi.json`](../../api/openapi.json) is the OpenAPI 3.1 contract for the stable control-plane
 requests used by the bundled Web UI. It covers authentication, controller activation,
 control-listener lifecycle and enrollment approval, state, tunnel and client
-operations, the optional local server name, traffic limits, and WARP. Ordinary config/QR downloads, backup/restore,
+operations, the optional local server name, UDP relay management, traffic limits, and WARP. Ordinary config/QR downloads, backup/restore,
 diagnostics and support bundles remain private Web UI details outside the contract;
 the dedicated controller enablement-backup route is documented.
 
@@ -12,6 +12,10 @@ an HttpOnly browser session cookie: signed in standalone mode, opaque and
 SQLite-backed in controller mode. Keep it behind the normal AWG-Forge access
 controls. Do not expose it to untrusted
 origins or attempt to automate it with copied browser cookies.
+
+`POST /api/login` accepts `password` and an optional `username`. If the request
+omits `username`, the server uses `admin`. If `WEBUI_USERNAME` specifies a
+different name, callers must supply it in the request.
 
 ## Mutation safety
 

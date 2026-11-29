@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
 import type { Messages } from "./i18n";
 import { downloadResponse } from "./utils";
@@ -118,17 +118,17 @@ export function ControllerOnboarding({ recent, notify, m }: { recent: boolean; n
   const external = endpoint ? !(endpoint.bind_ip === "127.0.0.1" || endpoint.bind_ip === "::1") || !(endpoint.advertised === "127.0.0.1" || endpoint.advertised === "::1") : false;
   let argumentsText = "";
   try { if (invitation) argumentsText = publicJoinArguments(invitation, name, mode); } catch { /* Invalid material is never copyable. */ }
-  return <section class="stack maintenance-section" aria-label={text.title}>
+  return <section className="stack maintenance-section" aria-label={text.title}>
     <h3>{text.title}</h3>
-    {!recent && <p class="note">{text.auth}</p>}
-    {endpoint ? <><p>{text.endpoint}: <code>{`https://${endpoint.advertised.includes(":") ? `[${endpoint.advertised}]` : endpoint.advertised}:${endpoint.port}`}</code></p><p class="note">{text.immutable}</p></> : <form class="form single" onSubmit={(event) => { event.preventDefault(); void perform(async (signal) => { const prepared = await api.controlPrepare({ bind_ip: bind, advertised, port: Number(port) }, signal); if (!signal.aborted) { setEndpoint(prepared); setReceipt(""); setConsent(false); setRetained(false); } }); }}>
+    {!recent && <p className="note">{text.auth}</p>}
+    {endpoint ? <><p>{text.endpoint}: <code>{`https://${endpoint.advertised.includes(":") ? `[${endpoint.advertised}]` : endpoint.advertised}:${endpoint.port}`}</code></p><p className="note">{text.immutable}</p></> : <form className="form single" onSubmit={(event) => { event.preventDefault(); void perform(async (signal) => { const prepared = await api.controlPrepare({ bind_ip: bind, advertised, port: Number(port) }, signal); if (!signal.aborted) { setEndpoint(prepared); setReceipt(""); setConsent(false); setRetained(false); } }); }}>
       <label>{text.bind}<input value={bind} onInput={(event) => setBind(event.currentTarget.value)} required /></label>
       <label>{text.advertised}<input value={advertised} onInput={(event) => setAdvertised(event.currentTarget.value)} required /></label>
       <label>{text.port}<input type="number" min={1} max={65535} value={port} onInput={(event) => setPort(event.currentTarget.value)} required /></label>
-      <button type="submit" class="button" disabled={!recent || busy}>{text.prepare}</button>
+      <button type="submit" className="button" disabled={!recent || busy}>{text.prepare}</button>
     </form>}
     {endpoint && !endpoint.enabled && <>
-      <form class="form single" onSubmit={(event) => { event.preventDefault(); void perform(async (signal) => {
+      <form className="form single" onSubmit={(event) => { event.preventDefault(); void perform(async (signal) => {
         setReceipt(""); setRetained(false); setConsent(false);
         const res = await api.controlBackup(password, signal); setPassword("");
         await checkIdentity(signal);
@@ -138,38 +138,38 @@ export function ControllerOnboarding({ recent, notify, m }: { recent: boolean; n
         await downloadResponse(res, "awg-forge-control.afbackup");
         if (!signal.aborted) setReceipt(nextReceipt);
       }); }}>
-        <label>{text.backupPassword}<input type="password" autocomplete="new-password" value={password} onInput={(event) => setPassword(event.currentTarget.value)} required minLength={12} /></label>
-        <button type="submit" class="button" disabled={!recent || busy}>{text.backup}</button>
+        <label>{text.backupPassword}<input type="password" autoComplete="new-password" value={password} onInput={(event) => setPassword(event.currentTarget.value)} required minLength={12} /></label>
+        <button type="submit" className="button" disabled={!recent || busy}>{text.backup}</button>
       </form>
       {receipt && <>
-        <label class="check-label"><input type="checkbox" checked={retained} onChange={(event) => setRetained(event.currentTarget.checked)} />{text.retained}</label>
-        {external && <label class="check-label"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.currentTarget.checked)} />{text.consent}</label>}
-        <button type="button" class="button primary" disabled={!recent || busy || !retained || (external && !consent)} onClick={() => void perform(async (signal) => { const currentReceipt = receipt; setReceipt(""); setRetained(false); setConsent(false); await api.controlEnable(currentReceipt, external, signal); const control = await api.controlStatus(signal); if (!signal.aborted) { setEndpoint(control.control); setControllerID(control.controller_id); } })}>{text.enable}</button>
+        <label className="check-label"><input type="checkbox" checked={retained} onChange={(event) => setRetained(event.currentTarget.checked)} />{text.retained}</label>
+        {external && <label className="check-label"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.currentTarget.checked)} />{text.consent}</label>}
+        <button type="button" className="button primary" disabled={!recent || busy || !retained || (external && !consent)} onClick={() => void perform(async (signal) => { const currentReceipt = receipt; setReceipt(""); setRetained(false); setConsent(false); await api.controlEnable(currentReceipt, external, signal); const control = await api.controlStatus(signal); if (!signal.aborted) { setEndpoint(control.control); setControllerID(control.controller_id); } })}>{text.enable}</button>
       </>}
     </>}
-    {endpoint?.enabled && !open && <button type="button" class="button primary" disabled={!recent || busy} onClick={() => void perform(async (signal) => { const control = await api.controlStatus(signal); if (!signal.aborted && control.controller_id === controllerID && control.control?.enabled) setOpen(true); })}>{text.add}</button>}
+    {endpoint?.enabled && !open && <button type="button" className="button primary" disabled={!recent || busy} onClick={() => void perform(async (signal) => { const control = await api.controlStatus(signal); if (!signal.aborted && control.controller_id === controllerID && control.control?.enabled) setOpen(true); })}>{text.add}</button>}
     {open && <>
-      {!invitation && <form class="form single" onSubmit={(event) => { event.preventDefault(); void perform(async (signal) => { const result = await api.nodeInvitation(signal); await checkIdentity(signal); publicJoinArguments(result, name, mode); if (!signal.aborted) { setStatus("waiting"); setInvitation(result); } }); }}>
+      {!invitation && <form className="form single" onSubmit={(event) => { event.preventDefault(); void perform(async (signal) => { const result = await api.nodeInvitation(signal); await checkIdentity(signal); publicJoinArguments(result, name, mode); if (!signal.aborted) { setStatus("waiting"); setInvitation(result); } }); }}>
         <label>{text.fresh}<select value={mode} onChange={(event) => setMode(event.currentTarget.value as "fresh" | "existing")}><option value="fresh">{text.fresh}</option><option value="existing">{text.existing}</option></select></label>
         <label>{text.name}<input value={name} maxLength={128} onInput={(event) => setName(event.currentTarget.value)} required /></label>
-        <p class="note">{text.maintenance}</p>
-        <button type="submit" class="button primary" disabled={!recent || busy}>{text.invite}</button>
+        <p className="note">{text.maintenance}</p>
+        <button type="submit" className="button primary" disabled={!recent || busy}>{text.invite}</button>
       </form>}
       {invitation && <>
-        <p class="note">{text.unpublished}</p>
-        <label>{text.parameters}<code class="controller-secret">{argumentsText}</code></label>
-        <button type="button" class="button" disabled={!argumentsText} onClick={() => { void navigator.clipboard.writeText(argumentsText).catch(() => notify(m.common.requestFailed)); }}>{text.copy}</button>
-        {invitation.secret && <><label>{text.secret}<input type="password" readonly autocomplete="off" value={invitation.secret} /></label><p class="note">{text.secretNote}</p></>}
+        <p className="note">{text.unpublished}</p>
+        <label>{text.parameters}<code className="controller-secret">{argumentsText}</code></label>
+        <button type="button" className="button" disabled={!argumentsText} onClick={() => { void navigator.clipboard.writeText(argumentsText).catch(() => notify(m.common.requestFailed)); }}>{text.copy}</button>
+        {invitation.secret && <><label>{text.secret}<input type="password" readOnly autoComplete="off" value={invitation.secret} /></label><p className="note">{text.secretNote}</p></>}
         {review && status === "pending" && <>
           <p>{text.name}: <strong>{review.requested_name}</strong></p>
-          <p>{text.comparison}: <code>{review.verification_code}</code></p><p class="note">{text.compareNote}</p>
-          <label class="check-label"><input type="checkbox" checked={matched} onChange={(event) => setMatched(event.currentTarget.checked)} />{text.matched}</label>
-          <button type="button" class="button primary" disabled={!matched || busy} onClick={() => void perform(async (signal) => { await api.enrollmentDecide(review.enrollment_id, review.verification_code, true, signal); if (!signal.aborted) { setStatus("approved"); setInvitation((old) => old ? { ...old, secret: "" } : null); } })}>{text.approve}</button>
-          <button type="button" class="button danger" disabled={busy} onClick={() => void perform(async (signal) => { await api.enrollmentDecide(review.enrollment_id, review.verification_code, false, signal); if (!signal.aborted) { setStatus("rejected"); active.current.abort(); setInvitation((old) => old ? { ...old, secret: "" } : null); } })}>{text.reject}</button>
+          <p>{text.comparison}: <code>{review.verification_code}</code></p><p className="note">{text.compareNote}</p>
+          <label className="check-label"><input type="checkbox" checked={matched} onChange={(event) => setMatched(event.currentTarget.checked)} />{text.matched}</label>
+          <button type="button" className="button primary" disabled={!matched || busy} onClick={() => void perform(async (signal) => { await api.enrollmentDecide(review.enrollment_id, review.verification_code, true, signal); if (!signal.aborted) { setStatus("approved"); setInvitation((old) => old ? { ...old, secret: "" } : null); } })}>{text.approve}</button>
+          <button type="button" className="button danger" disabled={busy} onClick={() => void perform(async (signal) => { await api.enrollmentDecide(review.enrollment_id, review.verification_code, false, signal); if (!signal.aborted) { setStatus("rejected"); active.current.abort(); setInvitation((old) => old ? { ...old, secret: "" } : null); } })}>{text.reject}</button>
         </>}
         <p role="status">{status === "connected" ? text.connected : status === "approved" ? text.presence : status === "expired" ? text.expired : status === "rejected" ? text.rejected : text.waiting}</p>
       </>}
-      <button type="button" class="button" onClick={reset}>{text.cancel}</button>
+      <button type="button" className="button" onClick={reset}>{text.cancel}</button>
     </>}
   </section>;
 }

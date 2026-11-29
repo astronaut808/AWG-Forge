@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/astronaut808/awg-forge/internal/config"
 	"github.com/astronaut808/awg-forge/internal/controlapi"
 	"github.com/google/uuid"
 )
@@ -17,7 +18,7 @@ import (
 func TestBrowserClientConfigExportAdmission(t *testing.T) {
 	auth, closeDB, now := controllerServerTestAuthAt(t, time.Now().Add(-time.Minute))
 	defer closeDB()
-	w := &web{controllerAuth: auth, sessions: []byte("test-session-secret")}
+	w := &web{cfg: config.Config{Password: "standalone-fixture"}, controllerAuth: auth, sessions: []byte("test-session-secret")}
 	handler := w.security(w.requireAuth(w.controllerNodesAPI))
 	a, err := auth.Authenticate(context.Background(), "admin", "correct horse battery staple", controllerServerTOTPCode(t, now.Add(30*time.Second)), "127.0.0.1", now.Add(30*time.Second))
 	if err != nil {

@@ -34,6 +34,7 @@ test("controller activation, TOTP login, recovery, reauthentication and mobile l
     await expect(page.getByRole("button", { name: m.login.logIn, exact: true })).toBeEnabled({ timeout: 10_000 });
     expect(statusRequests).toBeGreaterThan(1);
     await page.unroute("**/api/auth/status");
+    await page.getByLabel(m.ui.username, { exact: true }).fill("admin");
     await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
     await page.getByRole("button", { name: m.login.logIn, exact: true }).click();
     await expect(page.getByRole("button", { name: m.common.logOut, exact: true })).toBeVisible();
@@ -41,11 +42,11 @@ test("controller activation, TOTP login, recovery, reauthentication and mobile l
     const observer = await observerContext.newPage();
     await observer.goto(origin);
     await expect(observer.getByLabel(m.login.password, { exact: true })).toBeVisible();
-    await expect(observer.getByLabel(m.controller.username, { exact: true })).toHaveCount(0);
+    await expect(observer.getByLabel(m.controller.code, { exact: true })).toHaveCount(0);
 
     await page.getByRole("button", { name: m.common.maintenance, exact: true }).click();
-    let dialog = page.getByRole("dialog");
-    await dialog.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+    await page.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+    let dialog = page.getByRole("dialog", { name: m.maintenance.tabs.controller });
     await dialog.getByLabel(m.controller.username, { exact: true }).fill("admin");
     await dialog.getByLabel(m.controller.password, { exact: true }).fill("correct horse battery staple");
     await dialog.getByRole("button", { name: m.controller.generateMFA }).click();
@@ -68,7 +69,7 @@ test("controller activation, TOTP login, recovery, reauthentication and mobile l
     });
     await dialog.getByRole("button", { name: m.controller.activate }).click();
     await expect(dialog.locator(".controller-codes code")).toHaveCount(10);
-    await expect(observer.getByLabel(m.controller.username, { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(observer.getByLabel(m.controller.code, { exact: true })).toBeVisible({ timeout: 10_000 });
     const firstCodes = await dialog.locator(".controller-codes code").allTextContents();
     expect(firstCodes).toHaveLength(10);
     await dialog.getByRole("button", { name: m.common.close }).click();
@@ -79,8 +80,8 @@ test("controller activation, TOTP login, recovery, reauthentication and mobile l
     // Exercise the real prepare -> verified encrypted archive -> retained consent
     // -> enable flow. Secret-bearing browser artifacts remain disabled globally.
     await page.getByRole("button", { name: m.common.maintenance, exact: true }).click();
-    dialog = page.getByRole("dialog");
-    await dialog.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+    await page.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+    dialog = page.getByRole("dialog", { name: m.maintenance.tabs.controller });
     const controlPort = await freePort();
     await dialog.getByLabel(m.onboarding.port, { exact: true }).fill(String(controlPort));
     const preparing = page.waitForResponse((response) => response.url().endsWith("/api/controller/control/prepare"), { timeout: 15_000 });
@@ -106,8 +107,8 @@ test("controller activation, TOTP login, recovery, reauthentication and mobile l
     await expect(page.getByRole("button", { name: m.common.logOut, exact: true })).toBeVisible();
 
     await page.getByRole("button", { name: m.common.maintenance, exact: true }).click();
-    dialog = page.getByRole("dialog");
-    await dialog.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+    await page.getByRole("button", { name: m.maintenance.tabs.controller, exact: true }).click();
+    dialog = page.getByRole("dialog", { name: m.maintenance.tabs.controller });
     await dialog.getByLabel(m.controller.password, { exact: true }).fill("correct horse battery staple");
     await dialog.getByRole("button", { name: m.controller.useRecovery }).click();
     await dialog.getByLabel(m.controller.recoveryCode, { exact: true }).fill(firstCodes[0]);

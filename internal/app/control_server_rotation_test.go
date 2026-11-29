@@ -524,8 +524,7 @@ func TestInternalServerRotationJointRuntimeCommitFailureAndRestart(t *testing.T)
 			if err != nil {
 				cancel()
 				live.Close()
-				<-done
-				t.Fatal(err)
+				t.Fatal(errors.Join(err, <-done))
 			}
 			defer func() { _ = conn.Close() }()
 			if failure {

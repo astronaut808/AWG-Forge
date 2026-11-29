@@ -2,6 +2,7 @@
 set -euo pipefail
 
 APP_NAME="awg-forge"
+UPGRADE_IMAGE="${IMAGE:-}"
 IMAGE="${IMAGE:-ghcr.io/astronaut808/awg-forge:latest}"
 INSTALL_DIR_DEFAULT="/opt/awg-forge"
 ENV_FILE=".env"
@@ -154,13 +155,20 @@ dependency_bootstrap_supported() {
 }
 
 missing_host_packages() {
+  local mode="${1:-server}"
   have curl || printf '%s\n' curl
   [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt ]] || printf '%s\n' ca-certificates
+  have awk || printf '%s\n' gawk
+  if [[ "$mode" == relay ]]; then
+    have ip || { if [[ "$PACKAGE_FAMILY" == rpm ]]; then printf '%s\n' iproute; else printf '%s\n' iproute2; fi; }
+    have flock || printf '%s\n' util-linux
+    have jq || printf '%s\n' jq
+    return 0
+  fi
   have ip && have ss || { if [[ "$PACKAGE_FAMILY" == rpm ]]; then printf '%s\n' iproute; else printf '%s\n' iproute2; fi; }
   have iptables || printf '%s\n' iptables
   have openssl || printf '%s\n' openssl
   have modprobe || printf '%s\n' kmod
-  have awk || printf '%s\n' gawk
 }
 
 apt_install_missing() {
@@ -254,16 +262,17 @@ EOF
 }
 
 ensure_host_dependencies() {
+  local mode="${1:-server}"
   detect_distribution
   ok "distribution: $DISTRO_ID ${DISTRO_VERSION:-unknown version}"
   local install_engine=false install_compose=false
   have docker || install_engine=true
-  compose_cmd >/dev/null || install_compose=true
+  host_compose_available "$mode" || install_compose=true
   local -a packages=()
   local package
   while IFS= read -r package; do
     packages+=("$package")
-  done < <(missing_host_packages)
+  done < <(missing_host_packages "$mode")
 
   if $install_engine || $install_compose || (( ${#packages[@]} > 0 )); then
     if ! dependency_bootstrap_supported; then
@@ -296,7 +305,7 @@ ensure_host_dependencies() {
     fi
   fi
 
-  if [[ -n "$(missing_host_packages)" ]]; then
+  if [[ -n "$(missing_host_packages "$mode")" ]]; then
     fail "required host tools are still missing after preparation"
     return 1
   fi
@@ -313,12 +322,24 @@ ensure_host_dependencies() {
     confirm "Start the local Docker service?" "y" || return 1
     systemctl enable --now docker || return 1
   fi
-  if ! docker info >/dev/null 2>&1 || ! compose_cmd >/dev/null; then
+  if ! docker info >/dev/null 2>&1 || ! host_compose_available "$mode"; then
     fail "Docker or Compose is still unavailable after preparation"
     return 1
   fi
-  ensure_tun_device || return 1
-  ok "Docker, Compose and TUN are ready"
+  if [[ "$mode" == relay ]]; then
+    ok "Docker and Compose are ready"
+  else
+    ensure_tun_device || return 1
+    ok "Docker, Compose and TUN are ready"
+  fi
+}
+
+host_compose_available() {
+  if [[ "$1" == relay ]]; then
+    docker compose version >/dev/null 2>&1
+  else
+    compose_cmd >/dev/null
+  fi
 }
 
 ensure_tun_device() {
@@ -391,6 +412,28 @@ port_in_use_udp() {
   return 1
 }
 
+managed_relay_ports() {
+  # Installation also supports a non-root shell with access to Docker.
+  if ! running_as_root || ! have iptables; then
+    return 0
+  fi
+  iptables -w 5 -t nat -S | awk '
+    $1 == "-A" && $2 == "PREROUTING" {
+      port = ""
+      managed = 0
+      for (i = 3; i < NF; i++) {
+        if ($i == "--dport") port = $(i+1)
+        if ($i == "--comment") {
+          tag = $(i+1)
+          gsub(/"/, "", tag)
+          if (tag ~ /^awg-forge-relay-[0-9a-f]+-dnat$/ && length(tag) == 37) managed = 1
+        }
+      }
+      if (managed && port ~ /^[0-9]+$/) printf " %s ", port
+    }
+  '
+}
+
 random_u32() {
   od -An -N4 -tu4 /dev/urandom | tr -d ' \n'
 }
@@ -404,6 +447,8 @@ random_available_udp_port() {
   fi
   local count=$((last - first + 1))
   local start=$(( $(random_u32) % count ))
+  local relay_ports
+  relay_ports="$(managed_relay_ports)" || return 1
   local offset candidate
   for ((offset = 0; offset < count; offset++)); do
     candidate=$((first + (start + offset) % count))
@@ -413,7 +458,7 @@ random_available_udp_port() {
     case "$candidate" in
       53|123|443|500|3478|4500|5349) continue ;;
     esac
-    if ! port_in_use_udp "$candidate"; then
+    if [[ "$relay_ports" != *" $candidate "* ]] && ! port_in_use_udp "$candidate"; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -684,6 +729,7 @@ profile_from_choice() {
     1|1.0|legacy|awg_legacy_1_0) printf 'awg_legacy_1_0' ;;
     2|1.5|awg_1_5) printf 'awg_1_5' ;;
     3|2.0|awg_2_0) printf 'awg_2_0' ;;
+    4|3.x|awg_3) printf 'awg_3' ;;
     *) return 1 ;;
   esac
 }
@@ -693,13 +739,34 @@ profile_label() {
     awg_legacy_1_0) printf 'AmneziaWG Legacy / 1.0' ;;
     awg_1_5) printf 'AmneziaWG 1.5' ;;
     awg_2_0) printf 'AmneziaWG 2.0' ;;
+    awg_3) printf 'AmneziaWG 3.x (experimental)' ;;
   esac
+}
+
+choose_install_profile() {
+  {
+    printf '\n'
+    bold "Protocol profile"
+    printf '1) AmneziaWG Legacy / 1.0\n'
+    printf '2) AmneziaWG 1.5\n'
+    printf '3) AmneziaWG 2.0\n'
+    printf '4) AmneziaWG 3.x (experimental, requires a compatible image)\n'
+  } >&2
+  local choice
+  while choice="$(prompt "Choose profile" "3")"; do
+    if profile_from_choice "$choice"; then
+      return 0
+    fi
+    warn "Choose 1, 2, 3, or 4" >&2
+  done
+  return 1
 }
 
 profile_default_name() {
   case "$1" in
     awg_1_5) printf 'awg15' ;;
     awg_2_0) printf 'awg20' ;;
+    awg_3) printf 'awg3' ;;
     *) printf 'awg0' ;;
   esac
 }
@@ -708,6 +775,7 @@ profile_default_port() {
   case "$1" in
     awg_1_5) printf '51825' ;;
     awg_2_0) printf '51830' ;;
+    awg_3) printf '51840' ;;
     *) printf '51820' ;;
   esac
 }
@@ -716,6 +784,7 @@ profile_default_subnet() {
   case "$1" in
     awg_1_5) printf '10.15.0.0/24' ;;
     awg_2_0) printf '10.20.0.0/24' ;;
+    awg_3) printf '10.30.0.0/24' ;;
     *) printf '10.8.0.0/24' ;;
   esac
 }
@@ -773,8 +842,7 @@ prepare_workdir() {
       target="$INSTALL_DIR_DEFAULT"
     fi
   fi
-  mkdir -p "$target"
-  cd "$target"
+  mkdir -p "$target" && cd -P -- "$target" || return 1
   ok "working directory: $target"
 }
 
@@ -798,8 +866,8 @@ set_env_value() {
   if [[ ! -e "$ENV_FILE" ]]; then
     : >"$ENV_FILE"
   fi
-  tmp="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
-  awk -v key="$key" -v value="$value" '
+  tmp="$(mktemp "${ENV_FILE}.tmp.XXXXXX")" || return 1
+  if ! awk -v key="$key" -v value="$value" '
     $0 ~ "^" key "=" {
       if (!found) print key "=" value
       found = 1
@@ -807,8 +875,10 @@ set_env_value() {
     }
     { print }
     END { if (!found) print key "=" value }
-  ' "$ENV_FILE" >"$tmp"
-  mv "$tmp" "$ENV_FILE"
+  ' "$ENV_FILE" >"$tmp" || ! mv "$tmp" "$ENV_FILE"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
 }
 
 ensure_env_value() {
@@ -902,7 +972,6 @@ initialize_state() {
   local keepalive="$8"
   local mtu="$9"
   local profile="${10}"
-  local server_name="${11:-}"
 
   ensure_image_available
   local data_dir_abs
@@ -913,7 +982,6 @@ initialize_state() {
     --env-file "$ENV_FILE" \
     -v "$data_dir_abs:/etc/awg-forge$volume_suffix" \
     "$IMAGE" init \
-      --server-name "$server_name" \
       --server-host "$server_host" \
       --external-interface "$external_interface" \
       --profile "$profile" \
@@ -1037,73 +1105,424 @@ print_next_steps() {
   printf 'docker exec %s awg-forge doctor\n' "$APP_NAME"
 }
 
-upgrade_install_is_managed() {
-  [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" && -d "$DATA_DIR" ]] || return 1
-  grep -Eq '^[[:space:]]*env_file:[[:space:]]*\.env[[:space:]]*$' "$COMPOSE_FILE" || return 1
-  grep -Eq '^[[:space:]]*-[[:space:]]*\./data:/etc/awg-forge(:Z)?([[:space:]]|$)' "$COMPOSE_FILE" || return 1
-  local config_dir database_path
-  config_dir="$(env_value CONFIG_DIR)"
-  database_path="$(env_value DATABASE_PATH)"
-  [[ -z "$config_dir" || "$config_dir" == "/etc/awg-forge" ]] || return 1
-  [[ -z "$database_path" || "$database_path" == "/etc/awg-forge/awg-forge.db" ]] || return 1
+lock_installation() {
+  # Lock the working directory inode. A backup or rollback never replaces it.
+  if ! command -v flock >/dev/null || ! exec 9<. || ! flock -n 9; then
+    fail "could not lock this installation (flock is required); check for another installer or uninstall process"
+    return 1
+  fi
+}
+
+installation_ready_for_changes() {
+  local marker=.awg-forge-upgrade-pending
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    fail "an interrupted upgrade needs manual recovery; inspect $marker for the backup location"
+    return 1
+  fi
+}
+
+upgrade_host_layout() {
+  local directory="$1" data_path="$2" unsafe
+  [[ -f "$ENV_FILE" && -f "$COMPOSE_FILE" && -d "$DATA_DIR" && -f "$DATA_DIR/state.json" ]] || return 1
+  [[ ! -L "$ENV_FILE" && ! -L "$DATA_DIR" && ! -L "$COMPOSE_FILE" ]] || return 1
+  findmnt --kernel --json --list -o TARGET 2>/dev/null |
+    jq -e --arg data "$data_path" --arg env "$directory/$ENV_FILE" '
+      .filesystems | type == "array" and all(.[];
+        .target as $path | $path != $env and $path != $data and
+        ($path | startswith($data + "/") | not))
+    ' >/dev/null 2>&1 || return 1
+  unsafe="$(find "$DATA_DIR" \( -type f -links +1 -o ! -type f ! -type d \) -print -quit)" || return 1
+  [[ -z "$unsafe" ]]
+}
+
+upgrade_env_layout() {
+  jq -e '
+    (.CONFIG_DIR // "") as $config |
+    (.DATABASE_PATH // "") as $db |
+    (.AUDIT_LOG_PATH // "") as $audit |
+    ($config == "" or $config == "/etc/awg-forge") and
+    ($db == "" or $db == "/etc/awg-forge/awg-forge.db") and
+    ($audit == "" or $audit == "/etc/awg-forge/audit.log") and
+    ((.DATABASE_DSN // "") == "") and
+    ((.DATABASE_MODE // "") | IN("", "off", "sqlite"))
+  ' >/dev/null 2>&1
+}
+
+upgrade_docker_env() {
+  "$@" --format '{{json .Config.Env}}' 2>/dev/null |
+    jq -e 'map(capture("^(?<key>[^=]+)=(?<value>.*)$"; "s")) | from_entries' 2>/dev/null
+}
+
+upgrade_runtime_apply_setting() {
+  jq -er '(.APPLY_CONFIG // "") | IN("1", "true", "TRUE", "yes") | tostring'
+}
+
+upgrade_target_runtime_apply() {
+  local image="$1" setting
+  shift
+  setting="$("$@" config --format json awg-forge 2>/dev/null |
+    jq -er '.services["awg-forge"].environment // {} |
+      if has("APPLY_CONFIG") then (.APPLY_CONFIG // "") | tostring | IN("1", "true", "TRUE", "yes") | tostring
+      else "inherit" end' 2>/dev/null)" || return 1
+  if [[ "$setting" == inherit ]]; then
+    upgrade_docker_env timeout -k 1s 4s docker image inspect "$image" | upgrade_runtime_apply_setting
+  else
+    printf '%s\n' "$setting"
+  fi
+}
+
+upgrade_same_path() {
+  local actual="$1" expected="$2" parent
+  [[ "$actual" != "$expected" ]] || return 0
+  [[ "$actual" == /* && "${actual##*/}" == "${expected##*/}" ]] || return 1
+  parent="$(cd -P -- "${actual%/*}/" 2>/dev/null && pwd -P)" || return 1
+  [[ "${parent%/}/${actual##*/}" == "$expected" ]]
+}
+
+upgrade_container_layout() {
+  local id="$1" data_path="$2" source
+  source="$(docker inspect --format '{{json .Mounts}}' "$id" 2>/dev/null |
+    jq -er '
+      select(all(.[]; .Type == "bind" and ((.Propagation // "") | IN("", "rprivate")) and
+        (.Destination == "/etc/awg-forge" or
+        (.Destination == "/lib/modules" and .Source == "/lib/modules" and (.RW | not))))) |
+      map(select(.Destination == "/etc/awg-forge")) |
+      select(length == 1 and .[0].RW) | .[0].Source | strings
+    ' 2>/dev/null)" || return 1
+  upgrade_same_path "$source" "$data_path" || return 1
+  [[ "$(docker inspect --format '{{.HostConfig.NetworkMode}}:{{len .HostConfig.Tmpfs}}' "$id" 2>/dev/null)" == "host:0" ]] ||
+    return 1
+  upgrade_docker_env docker inspect "$id" | upgrade_env_layout
+}
+
+upgrade_compose_can_validate_layout() {
+  local probe=$'services:\n  awg-forge:\n    image: scratch\n    env_file: /dev/null\n'
+  # Both config paths must return usable JSON, regardless of the flags advertised.
+  printf '%s' "$probe" |
+    "$@" -f - config --no-interpolate --format json awg-forge 2>/dev/null |
+    jq -e '.services["awg-forge"].env_file | type == "array" and length == 1' >/dev/null 2>&1 &&
+    printf '%s' "$probe" |
+      "$@" -f - config --format json awg-forge 2>/dev/null |
+      jq -e '.services["awg-forge"].image == "scratch"' >/dev/null 2>&1
+}
+
+upgrade_compose_path_has_project_context() {
+  local path="$1"
+  shift
+  # Compose flattens include/extends in its service model. Parse the source as
+  # an inert extension to verify where the unexpanded env_file was declared.
+  {
+    printf 'services:\n  awg-forge:\n    image: scratch\nx-awg-source:\n'
+    sed 's/^/  /' "$COMPOSE_FILE"
+  } |
+    "$@" -f - config --no-interpolate --no-path-resolution --format json awg-forge 2>/dev/null |
+    jq -e --arg path "$path" '
+      ."x-awg-source" | select((.include // []) == []) | .services["awg-forge"] |
+      .extends == null and (.env_file |
+        IN($path, [$path], [{path: $path}], [{path: $path, required: true}]))
+    ' >/dev/null 2>&1
+}
+
+upgrade_compose_layout() (
+  local directory="$1" data_path="$2" compose="$3"
+  shift 3
+  local -a cli command
+  read -r -a cli <<<"$compose"
+  command=("${cli[@]}" "$@")
+  cd -P -- "$directory" || return 1
+  local path env_model='
+      .services["awg-forge"] |
+      {env_file, env_keys: ((.environment // {}) |
+        if type == "array" then map(split("=")[0]) else keys end)}
+  ' env_path='
+      select(.env_keys | all(. != "DATABASE_MODE" and (contains("$") | not))) |
+      .env_file | select(type == "array" and length == 1) | .[0] |
+      if type == "object" then select(. == {path} or . == {path, required: true}) | .path else . end |
+      strings | select(length > 0 and (contains("\n") | not) and (contains("\u0000") | not))
+  '
+  # Use Compose's resolved env_file path when its output retains the metadata.
+  # Earlier versions expose only the model without interpolation.
+  local resolved
+  if resolved="$("${command[@]}" config --no-env-resolution --format json awg-forge 2>/dev/null |
+    jq -ce "$env_model | select(.env_file != null)" 2>/dev/null)"; then
+    path="$(jq -er "$env_path" <<<"$resolved" 2>/dev/null)" || return 1
+  else
+    path="$("${command[@]}" config --no-interpolate --no-path-resolution --format json awg-forge 2>/dev/null |
+      jq -er "$env_model | $env_path" 2>/dev/null)" || return 1
+    if [[ "$path" == *'$'* ]]; then
+      upgrade_compose_path_has_project_context "$path" "${cli[@]}" || return 1
+      # Resolve the original expression before normalizing path components.
+      path="$(jq -n --arg path "$path" '{services: {"awg-forge": {image: "scratch", environment: {AWG_FORGE_ENV_FILE_CHECK: $path}}}}' |
+        "${cli[@]}" -f - config --format json awg-forge 2>/dev/null |
+        jq -er '.services["awg-forge"].environment.AWG_FORGE_ENV_FILE_CHECK | strings |
+          select(length > 0 and (contains("\n") | not) and (contains("\u0000") | not))' 2>/dev/null)" || return 1
+      # Compose expands home paths and cleans parent traversal before resolving symlinks.
+      [[ "$path" != '~'* && "/$path/" != */../* ]] || return 1
+    else
+      path="$("${command[@]}" config --no-interpolate --format json awg-forge 2>/dev/null |
+        jq -er "$env_model | $env_path" 2>/dev/null)" || return 1
+    fi
+  fi
+  [[ "$path" == /* ]] || path="$directory/$path"
+  upgrade_same_path "$path" "$directory/$ENV_FILE" || return 1
+  "${command[@]}" config --format json awg-forge 2>/dev/null |
+    jq -e --arg data "$data_path" '
+      .services["awg-forge"] | select(
+      .container_name == "awg-forge" and .network_mode == "host" and
+      .build == null and .entrypoint == null and (.command | IN(null, ["serve"])) and
+      ((.volumes_from // []) | length == 0) and ((.tmpfs // []) | length == 0) and
+      ((.secrets // []) | length == 0) and ((.configs // []) | length == 0) and
+      (.volumes |
+        any(.[]; .target == "/etc/awg-forge" and .source == $data and (.read_only | not)) and
+        all(.[]; .type == "bind" and ((.bind.propagation // "") | IN("", "rprivate")) and
+          (.target == "/etc/awg-forge" or
+          (.target == "/lib/modules" and .source == "/lib/modules" and .read_only))))
+      ) | .environment // {}
+    ' 2>/dev/null | upgrade_env_layout
+)
+
+upgrade_compose_files_match() {
+  local actual="$1" directory="$2"
+  local expected="$directory/$COMPOSE_FILE" base_file
+  [[ "$actual" != "$expected" ]] || return 0
+  base_file="$expected"
+  if [[ "$actual" != "$expected,"* ]]; then
+    base_file="${actual%%,*}"
+    upgrade_same_path "$base_file" "$expected" || return 1
+  fi
+  [[ "$actual" != "$base_file" ]] || return 0
+
+  # Compose retains the deleted image override name in the container label.
+  local override="${actual#"$base_file,"}"
+  local name="${override##*/}"
+  [[ "$actual" == "$base_file,$override" &&
+     "$name" =~ ^\.awg-forge-(rollback|upgrade)\.[[:alnum:]]{6}$ &&
+     ! -e "$override" && ! -L "$override" ]] &&
+    upgrade_same_path "$override" "$directory/$name"
 }
 
 upgrade_backup() {
-  local backup_dir="$1"
-  mkdir -p "$backup_dir"
-  cp -a "$ENV_FILE" "$backup_dir/$ENV_FILE"
-  cp -a "$DATA_DIR" "$backup_dir/$DATA_DIR"
-  chmod 700 "$backup_dir" || true
+  local backup_dir="$1" previous_image="$2"
+  cp -a "$ENV_FILE" "$backup_dir/$ENV_FILE" || return 1
+  chmod 600 "$backup_dir/$ENV_FILE" || return 1
+  cp -a "$DATA_DIR" "$backup_dir/$DATA_DIR" || return 1
+  (umask 077; printf '%s\n' "$previous_image" >"$backup_dir/previous-image-id") || return 1
   ok "upgrade backup saved to $backup_dir"
 }
 
 restore_upgrade_backup() {
   local backup_dir="$1"
+  local staging
   [[ -f "$backup_dir/$ENV_FILE" && -d "$backup_dir/$DATA_DIR" ]] || return 1
-  rm -rf "$DATA_DIR"
-  cp -a "$backup_dir/$DATA_DIR" "$DATA_DIR"
-  cp -a "$backup_dir/$ENV_FILE" "$ENV_FILE"
-  chmod 600 "$ENV_FILE" || true
+  staging="$(mktemp -d .upgrade-restore.XXXXXX)" || return 1
+  if ! cp -a "$backup_dir/$DATA_DIR" "$staging/$DATA_DIR" ||
+     ! cp -a "$backup_dir/$ENV_FILE" "$staging/$ENV_FILE" ||
+     ! chmod 600 "$staging/$ENV_FILE"; then
+    rm -rf -- "$staging"
+    return 1
+  fi
+  if [[ -e "$DATA_DIR" || -L "$DATA_DIR" ]] && ! mv -- "$DATA_DIR" "$staging/previous-data"; then
+    rm -rf -- "$staging"
+    return 1
+  fi
+  if ! mv -- "$staging/$DATA_DIR" "$DATA_DIR"; then
+    if [[ -e "$staging/previous-data" || -L "$staging/previous-data" ]]; then
+      mv -- "$staging/previous-data" "$DATA_DIR" ||
+        warn "pre-rollback data is retained at $staging/previous-data"
+    fi
+    return 1
+  fi
+  if ! mv -f -- "$staging/$ENV_FILE" "$ENV_FILE"; then
+    warn "pre-rollback data is retained at $staging/previous-data"
+    return 1
+  fi
+  rm -rf -- "$staging" || warn "could not remove rollback staging directory $staging"
 }
 
 enable_sqlite_env() {
-  set_env_value DATABASE_MODE sqlite
-  ensure_env_value DATABASE_PATH /etc/awg-forge/awg-forge.db
-  ensure_env_value DATABASE_DSN ""
-  ensure_env_value DATABASE_RETENTION_DAYS 90
-  ensure_env_value DATABASE_BUSY_TIMEOUT 5s
-  ensure_env_value DATABASE_QUERY_TIMEOUT 2s
-  ensure_env_value DATABASE_MAX_OPEN_CONNS 1
-  ensure_env_value DATABASE_MAX_IDLE_CONNS 1
-  chmod 600 "$ENV_FILE" || true
+  set_env_value DATABASE_MODE sqlite || return 1
+  ensure_env_value DATABASE_PATH /etc/awg-forge/awg-forge.db || return 1
+  ensure_env_value DATABASE_DSN "" || return 1
+  ensure_env_value DATABASE_RETENTION_DAYS 90 || return 1
+  ensure_env_value DATABASE_BUSY_TIMEOUT 5s || return 1
+  ensure_env_value DATABASE_QUERY_TIMEOUT 2s || return 1
+  ensure_env_value DATABASE_MAX_OPEN_CONNS 1 || return 1
+  ensure_env_value DATABASE_MAX_IDLE_CONNS 1 || return 1
+  chmod 600 "$ENV_FILE"
+}
+
+upgrade_probe_settings() {
+  local id="$1" role
+  role="$(jq -er '(.mode // "") | select(. == "" or . == "standalone" or . == "node" or . == "controller")' "$DATA_DIR/state.json" 2>/dev/null)" || return 1
+  upgrade_docker_env timeout -k 1s 4s docker inspect "$id" |
+    jq -er --arg role "$role" '
+      (.WEBUI_HOST // "" | if . == "" then "127.0.0.1" else . end) as $host |
+      (.WEBUI_PORT // "" | if . == "" then "51821" else . end) as $port |
+      select(($host | test("^[a-zA-Z0-9.:_-]+$")) and
+             ($port | test("^[0-9]{1,5}$") and (tonumber | . > 0 and . <= 65535))) |
+      (.APPLY_CONFIG // "") as $apply |
+      [$host, $port, (if $role == "controller" or (.PASSWORD // "") != "" then "401" else "200" end),
+       (if (["1", "true", "TRUE", "yes"] | index($apply)) == null then "false" else "true" end)] | @tsv
+    ' 2>/dev/null
+}
+
+upgrade_warp_interface() {
+  jq -er '
+    if any(.tunnels[]?; .enabled == true and .egress_mode == "warp") then
+      (.warp.interface_name // "" | if . == "" then "warp0" else . end) |
+      select(test("^[A-Za-z][A-Za-z0-9_.-]{0,31}$") and (contains("..") | not))
+    else "-" end
+  ' "$DATA_DIR/state.json" 2>/dev/null
+}
+
+# Return 1 for a confirmed failure and 2 if the probe could not determine readiness.
+upgrade_verify_warp() {
+  local id="$1" interface reported links status
+  interface="$(upgrade_warp_interface)" || return 2
+  [[ "$interface" != "-" ]] || return 0
+  reported="$(jq -er 'if (.warp.last_apply_error // "") == "" then "ok" else "failed" end' "$DATA_DIR/state.json" 2>/dev/null)" || return 2
+  [[ "$reported" == ok ]] || return 1
+  links="$(timeout -k 1s 4s docker exec "$id" ip -j link show 2>/dev/null)" || return 2
+  status="$(jq -er --arg interface "$interface" '
+    select(type == "array") |
+    if any(.[]; .ifname == $interface and (.flags | index("UP") != null)) then "up" else "down" end
+  ' <<<"$links" 2>/dev/null)" || return 2
+  [[ "$status" == up ]]
 }
 
 upgrade_verify() {
-  local database_mode="$1"
-  local doctor_log running
-  running="$(docker inspect --format '{{.State.Running}}' "$APP_NAME" 2>/dev/null || true)"
-  if [[ "$running" != "true" ]]; then
-    fail "new container is not running"
-    return 1
+  local image="$1" schema="${2:-}" verify_warp="${4:-true}"
+  local id settings host port expected apply scheme mode request_host observed status initial="" consecutive=0 database_status
+  local -a probe_options=(--noproxy '*')
+  local deadline=$((SECONDS + 45))
+  id="$(timeout -k 1s 4s docker inspect --format '{{.Id}}' "$APP_NAME" 2>/dev/null)" || return 1
+  settings="$(upgrade_probe_settings "$id")" || return 1
+  IFS=$'\t' read -r host port expected apply <<<"$settings"
+  case "$host" in
+    0.0.0.0) host=127.0.0.1 ;;
+    ::) host='[::1]' ;;
+    *:*) host="[$host]" ;;
+  esac
+  mode=off
+  if [[ -e "$DATA_DIR/tls/config.json" ]]; then
+    mode="$(jq -er '.mode' "$DATA_DIR/tls/config.json" 2>/dev/null)" || return 1
   fi
-  if [[ "$database_mode" == "sqlite" ]]; then
-    if ! docker exec "$APP_NAME" awg-forge db status; then
-      fail "SQLite status check failed"
+  request_host="$host"
+  case "$mode" in
+    off|reverse-proxy) scheme=http ;;
+    manual)
+      scheme=https
+      # Manual certificates can use an operator's private CA. This local probe
+      # sends no credentials and does not establish trust for browser sessions.
+      probe_options+=(--insecure)
+      ;;
+    acme-domain|acme-ip)
+      scheme=https
+      request_host="$(jq -er 'if .mode == "acme-domain" then .acme_domain else .acme_ip end |
+        select(test("^[a-zA-Z0-9.:_-]+$"))' "$DATA_DIR/tls/config.json" 2>/dev/null)" || return 1
+      [[ "$request_host" != *:* ]] || request_host="[$request_host]"
+      # Preserve certificate identity and domain SNI while connecting locally.
+      probe_options+=(--connect-to "${request_host}:${port}:${host}:${port}")
+      ;;
+    *) return 1 ;;
+  esac
+
+  # The probe trusts no proxy headers and discards the response body.
+  while (( SECONDS < deadline )); do
+    observed="$(timeout -k 1s 4s docker inspect --format '{{.Image}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' "$id" 2>/dev/null)" ||
       return 1
+    [[ "$observed" == "$image running "* ]] || return 1
+    [[ -z "${3:-}" || "$observed" == "$image running 0 "* ]] || return 1
+    [[ -z "$initial" || "$observed" == "$initial" ]] || return 1
+    initial="$observed"
+    if status="$(curl -q --max-time 2 --silent --output /dev/null \
+      "${probe_options[@]}" --write-out '%{http_code}' -- "${scheme}://${request_host}:${port}/api/state")" &&
+       [[ "$status" == "$expected" ]]; then
+      consecutive=$((consecutive + 1))
+      if (( consecutive == 4 )); then
+        if [[ -n "$schema" ]]; then
+          database_status="$(timeout -k 1s 4s docker exec "$id" awg-forge db status 2>/dev/null)" || return 1
+          grep -Fqx 'OK   database: sqlite' <<<"$database_status" || return 1
+          grep -Fqx "$schema" <<<"$database_status" || return 1
+        fi
+        if [[ "$verify_warp" == true && "$apply" == true ]] && ! upgrade_verify_warp "$id"; then
+          fail "WARP runtime did not become ready for enabled WARP tunnels"
+          return 1
+        fi
+        [[ "$(timeout -k 1s 4s docker inspect --format '{{.Image}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}' "$id" 2>/dev/null)" == "$initial" ]]
+        return
+      fi
+    else
+      consecutive=0
     fi
+    sleep 2
+  done
+  return 1
+}
+
+upgrade_doctor() {
+  local doctor_log
+  doctor_log="$(mktemp)" || return 0
+  if ! timeout -k 1s 10s docker exec "$APP_NAME" awg-forge doctor >"$doctor_log" 2>&1 ||
+     doctor_has_failures "$doctor_log"; then
+    warn "Doctor reports issues; run docker exec $APP_NAME awg-forge doctor for diagnostics"
+  else
+    ok "Doctor completed"
   fi
-  doctor_log="$(mktemp)"
-  if ! docker exec "$APP_NAME" awg-forge doctor >"$doctor_log" 2>&1; then
-    cat "$doctor_log" || true
-    rm -f "$doctor_log"
-    warn "Doctor could not complete; inspect its output before relying on the updated service"
-    return 0
-  fi
-  cat "$doctor_log"
-  if doctor_has_failures "$doctor_log"; then
-    warn "Doctor reports existing or runtime issues; inspect its output"
-  fi
-  rm -f "$doctor_log"
+  rm -f -- "$doctor_log"
+}
+
+upgrade_retire_retained_kernel_warp() {
+  local compose="$1" override="$2" interface
+  interface="$(upgrade_warp_interface)" || return 1
+  [[ "$interface" != "-" ]] || return 0
+  # The restored image lacks the old container's runtime files. Retire only an
+  # authenticated kernel link so that image can recreate WARP from restored state.
+  jq -er '.warp.private_key // "" | split("#")[0] | gsub("[ \t\n\r\f\u000b]"; "")' "$DATA_DIR/state.json" 2>/dev/null |
+    timeout -k 1s 10s $compose -f "$COMPOSE_FILE" -f "$override" run --rm --no-deps --pull never -T \
+      --entrypoint /bin/sh awg-forge -ec '
+        case "${APPLY_CONFIG:-}" in 1|true|TRUE|yes) ;; *) exit 0 ;; esac
+        iface=$1
+        links=$(ip -o link show type amneziawg)
+        if ! printf "%s\n" "$links" | awk -F ": " -v iface="$iface" '\''$2 == iface { found = 1 } END { exit !found }'\''; then
+          exit 0
+        fi
+        expected=$(awg pubkey)
+        actual=$(awg show "$iface" public-key)
+        [ -n "$expected" ] && [ "$actual" = "$expected" ] || exit 1
+        ip link delete dev "$iface"
+      ' sh "$interface" >/dev/null 2>&1
+}
+
+upgrade_warp_policy_commands() {
+  # Keep these identifiers in sync with internal/warp.
+  local table=51821 protocol=242 rules routes
+  rules="$("$@" -4 -j -N rule show table "$table" protocol "$protocol" 2>/dev/null)" || return 1
+  routes="$("$@" -4 -j -N route show table all proto "$protocol" 2>/dev/null)" || return 1
+  jq -rn --arg table "$table" --arg protocol "$protocol" --argjson rules "$rules" --argjson routes "$routes" '
+    def ipv4: test("^[0-9]+(\\.[0-9]+){3}(/[0-9]+)?$");
+    if ($rules | type) != "array" or ($routes | type) != "array" then error("invalid routing snapshot") else
+      ($rules[] | select(.table == $table and .protocol == $protocol) |
+        select((.src // "" | ipv4) and (.priority | type == "number")) |
+        (if (.src | contains("/")) then .src else "\(.src)/\(.srclen // 32)" end) as $source |
+        select($source | ipv4) |
+        "rule del priority \(.priority) from \($source) lookup \($table) protocol \($protocol)"),
+      ($routes[] | select(.table == $table and .protocol == $protocol) |
+        select((.dst == "default" or (.dst // "" | ipv4)) and (.dev // "" | test("^[A-Za-z][A-Za-z0-9_.-]{0,31}$"))) |
+        "route del \(.dst) dev \(.dev) table \($table) proto \($protocol)")
+    end
+  ' 2>/dev/null
+}
+
+upgrade_remove_replacement_warp_policy() {
+  local compose="$1" override="$2" baseline="$3" current delta
+  local -a runner
+  read -r -a runner <<<"$compose"
+  runner+=(-f "$COMPOSE_FILE" -f "$override" run --rm --no-deps --pull never -T --entrypoint ip awg-forge)
+  current="$(upgrade_warp_policy_commands timeout -k 1s 10s "${runner[@]}")" || return 1
+  delta="$(LC_ALL=C comm -23 <(printf '%s\n' "$current" | LC_ALL=C sort -u) <(printf '%s\n' "$baseline" | LC_ALL=C sort -u))" || return 1
+  [[ -z "$delta" ]] || printf '%s\n' "$delta" |
+    timeout -k 1s 10s "${runner[@]}" -4 -batch - >/dev/null 2>&1
 }
 
 upgrade_rollback() {
@@ -1111,37 +1530,59 @@ upgrade_rollback() {
   local backup_dir="$2"
   local previous_image="$3"
   local recreated="$4"
-  local override
+  local override="$5"
+  local previous_warp_ready="$6"
+  local baseline_warp_policy="$7"
+  local replacement_apply="${8:-unknown}" warp_policy_restored=true
 
   warn "upgrade failed; restoring the previous installation"
   if [[ "$recreated" == "true" ]]; then
-    $compose down --remove-orphans || true
+    if ! $compose stop awg-forge; then
+      fail "could not stop the replacement container before restoring $backup_dir"
+      return 1
+    fi
   fi
   if ! restore_upgrade_backup "$backup_dir"; then
     fail "could not restore $backup_dir automatically"
     return 1
   fi
   if [[ "$recreated" == "true" ]]; then
-    override="$(mktemp)"
-    cat >"$override" <<EOF
+    if ! cat >"$override" <<EOF
 services:
   awg-forge:
     image: $previous_image
 EOF
-    if ! $compose -f "$COMPOSE_FILE" -f "$override" up -d --force-recreate awg-forge; then
-      rm -f "$override"
+    then
+      return 1
+    fi
+    if [[ "$replacement_apply" != false ]] &&
+       { [[ "$baseline_warp_policy" == unknown ]] || ! upgrade_remove_replacement_warp_policy "$compose" "$override" "$baseline_warp_policy"; }; then
+      warn "could not confirm removal of WARP policy installed by the replacement"
+      warp_policy_restored=false
+    fi
+    if ! upgrade_retire_retained_kernel_warp "$compose" "$override"; then
+      warn "could not retire a retained WARP kernel interface before restarting the previous image"
+    fi
+    if ! $compose -f "$COMPOSE_FILE" -f "$override" up -d --no-deps --force-recreate --pull never --no-build awg-forge; then
       fail "could not restart the previous image $previous_image"
       return 1
     fi
-    rm -f "$override"
   elif ! $compose start awg-forge; then
     fail "could not restart the previous container"
+    return 1
+  fi
+  if ! upgrade_verify "$previous_image" "" "" "$previous_warp_ready"; then
+    fail "previous image did not become ready after restoring $backup_dir"
+    return 1
+  fi
+  if [[ "$warp_policy_restored" != true ]]; then
+    fail "the previous image is running, but rollback could not verify WARP policy cleanup"
     return 1
   fi
   warn "previous installation restored from $backup_dir"
 }
 
-upgrade_main() {
+upgrade_main() (
   bold "awg-forge upgrade"
   if [[ "$(uname -s)" != "Linux" ]]; then
     fail "install.sh is intended for Linux servers"
@@ -1157,24 +1598,75 @@ upgrade_main() {
     return 1
   fi
   require_tty
-  prepare_workdir
-  if ! upgrade_install_is_managed; then
-    fail "upgrade supports the managed .env + docker-compose.yml + ./data layout only"
-    printf 'Use a manual upgrade for custom Compose files, CONFIG_DIR, or DATABASE_PATH.\n' >&2
+  if ! prepare_workdir; then
+    fail "could not open the installation directory"
     return 1
   fi
-  if ! $compose config -q; then
-    fail "$COMPOSE_FILE is not valid"
+  lock_installation || return 1
+  upgrade_locked "$compose"
+)
+
+upgrade_locked() (
+  local compose="$1" directory data_path docker_endpoint
+  local marker=.awg-forge-upgrade-pending
+  local -a base target target_files
+  # Use the same managed Compose project for upgrade and rollback.
+  local -x COMPOSE_FILE="$COMPOSE_FILE"
+  local -x COMPOSE_REMOVE_ORPHANS=false
+  read -r -a base <<<"$compose"
+  installation_ready_for_changes || return 1
+  if ! command -v jq >/dev/null || ! command -v findmnt >/dev/null || ! command -v stat >/dev/null ||
+     ! command -v timeout >/dev/null || ! command -v curl >/dev/null; then
+    fail "managed upgrade requires jq, findmnt, stat, timeout, and curl"
     return 1
   fi
-  if ! docker inspect "$APP_NAME" >/dev/null 2>&1; then
-    fail "container $APP_NAME was not found; refusing an upgrade without rollback context"
+  if ! docker_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" ||
+     [[ "$docker_endpoint" != unix://* || "${DOCKER_HOST:-unix://}" != unix://* ]]; then
+    fail "managed upgrade requires a local Docker daemon"
+    return 1
+  fi
+  directory="$(pwd -P)" || return 1
+  data_path="$(cd "$DATA_DIR" && pwd -P)" || return 1
+  if ! upgrade_compose_can_validate_layout "${base[@]}"; then
+    fail "this Docker Compose version cannot report the required JSON config and env_file metadata; update Docker Compose and retry"
+    return 1
+  fi
+  if ! upgrade_host_layout "$directory" "$data_path"; then
+    fail "target Compose service or on-disk layout cannot be restored safely; use a manual upgrade"
+    return 1
+  fi
+  local container_id compose_id config_files project
+  if ! container_id="$(docker inspect --format '{{.Id}}' "$APP_NAME" 2>/dev/null)" ||
+     [[ -z "$container_id" ]] ||
+     ! project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container_id" 2>/dev/null)" ||
+     [[ ! "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    fail "the Compose service does not match container $APP_NAME"
+    return 1
+  fi
+  if ! config_files="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$container_id" 2>/dev/null)" ||
+     ! upgrade_compose_files_match "$config_files" "$directory"; then
+    fail "the running container uses a custom Compose configuration; use a manual upgrade"
+    return 1
+  fi
+  # A previous Compose run may have derived its name from a symlink or -p.
+  local -x COMPOSE_PROJECT_NAME="$project"
+  if ! compose_id="$( "${base[@]}" ps -aq awg-forge 2>/dev/null)" ||
+     [[ "$container_id" != "$compose_id" ]]; then
+    fail "the Compose service does not match container $APP_NAME"
+    return 1
+  fi
+  if ! upgrade_compose_layout "$directory" "$data_path" "$compose"; then
+    fail "target Compose service or on-disk layout cannot be restored safely; use a manual upgrade"
+    return 1
+  fi
+  if ! upgrade_container_layout "$container_id" "$data_path"; then
+    fail "the existing container layout cannot be restored safely; use a manual upgrade"
     return 1
   fi
 
   local database_mode enable_sqlite=false create_missing_sqlite=false
-  database_mode="$(env_value DATABASE_MODE)"
-  database_mode="${database_mode:-off}"
+  database_mode="$( "${base[@]}" config --format json awg-forge 2>/dev/null |
+    jq -er '.services["awg-forge"].environment.DATABASE_MODE // "" | if . == "" then "off" else . end' 2>/dev/null)" || return 1
   case "$database_mode" in
     off)
       printf '\n'
@@ -1199,50 +1691,145 @@ upgrade_main() {
       return 1
       ;;
     *)
-      fail "unsupported DATABASE_MODE=$database_mode"
+      fail "unsupported DATABASE_MODE"
       return 1
       ;;
   esac
 
-  local previous_image backup_dir recreated=false
-  previous_image="$(docker inspect --format '{{.Image}}' "$APP_NAME")"
-  backup_dir="$(mktemp -d "upgrade-backup-$(date -u +%Y%m%d-%H%M%S).XXXXXX")"
-
+  local previous_image backup_dir override target_ref target_image recreated=false schema="" migration_status
+  local previous_warp_ready=true previous_warp_status=0 baseline_warp_policy=unknown target_apply
+  if ! previous_image="$(docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null)" ||
+     [[ ! "$previous_image" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    fail "could not identify the previous image for rollback"
+    return 1
+  fi
+  target_ref="$UPGRADE_IMAGE"
+  if [[ -z "$target_ref" ]]; then
+    target_ref="$( "${base[@]}" config --format json awg-forge 2>/dev/null |
+      jq -er '.services["awg-forge"].image' 2>/dev/null)" || return 1
+  fi
+  if [[ ! "$target_ref" =~ ^[[:alnum:]][[:alnum:]./_:@-]*$ ]]; then
+    fail "invalid target image reference"
+    return 1
+  fi
+  override="$(mktemp .awg-forge-upgrade.XXXXXX)" || return 1
+  trap 'rm -f -- "$override"' EXIT
+  printf 'services:\n  awg-forge:\n    image: %s\n' "$target_ref" >"$override" || return 1
+  target_files=(-f "$COMPOSE_FILE" -f "$override")
+  target=("${base[@]}" "${target_files[@]}")
+  if ! upgrade_compose_layout "$directory" "$data_path" "$compose" "${target_files[@]}"; then
+    fail "target Compose service cannot be restored safely"
+    return 1
+  fi
   muted "Pulling the target image..."
-  if ! $compose pull awg-forge; then
+  if ! "${target[@]}" pull awg-forge; then
     fail "could not pull the target image; the running installation was not changed"
     return 1
   fi
-  if ! $compose stop awg-forge; then
+  if ! target_image="$(docker image inspect --format '{{.Id}}' "$target_ref" 2>/dev/null)" ||
+     [[ ! "$target_image" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+     ! docker image inspect --format '{{json .Config.Volumes}}' "$target_image" 2>/dev/null |
+        jq -e '(keys? // []) | all(. == "/etc/awg-forge")' >/dev/null 2>&1 ||
+     ! upgrade_docker_env docker image inspect "$target_image" | upgrade_env_layout; then
+    fail "could not verify a managed target image"
+    return 1
+  fi
+  # Pin both the migration and the replacement to the image we inspected.
+  printf 'services:\n  awg-forge:\n    image: %s\n' "$target_image" >"$override" || return 1
+  if ! upgrade_compose_layout "$directory" "$data_path" "$compose" "${target_files[@]}"; then
+    fail "pinned target Compose service cannot be restored safely"
+    return 1
+  fi
+  # Docker's saved bind path can resolve to a different directory than the live mount.
+  # Do not follow a symlink at data itself: cp -a would copy the link.
+  local host_data_identity mounted_data_identity
+  if ! host_data_identity="$(stat -c '%d:%i' -- "$DATA_DIR" 2>/dev/null)" ||
+     ! mounted_data_identity="$(timeout -k 1s 4s docker exec "$container_id" stat -c '%d:%i' -- /etc/awg-forge 2>/dev/null)" ||
+     [[ ! "$host_data_identity" =~ ^[0-9]+:[0-9]+$ || "$host_data_identity" != "$mounted_data_identity" ]]; then
+    fail "could not verify that the running container uses this data directory; check the installation path and bind mount"
+    return 1
+  fi
+  # A rollback must recover the old installation, including WARP if it was ready before the stop.
+  upgrade_verify_warp "$container_id" || previous_warp_status=$?
+  if [[ "$previous_warp_status" == 1 ]]; then
+    previous_warp_ready=false
+  elif [[ "$previous_warp_status" != 0 ]]; then
+    warn "could not determine baseline WARP readiness; rollback will require WARP readiness"
+  fi
+  target_apply="$(upgrade_target_runtime_apply "$target_image" "${target[@]}")" || target_apply=unknown
+  if [[ "$target_apply" != false ]]; then
+    baseline_warp_policy="$(upgrade_warp_policy_commands timeout -k 1s 4s docker exec "$container_id" ip)" || baseline_warp_policy=unknown
+  fi
+  backup_dir="$(mktemp -d "upgrade-backup-$(date -u +%Y%m%d-%H%M%S).XXXXXX")" || return 1
+  if ! "${base[@]}" stop awg-forge; then
     fail "could not stop the current container"
     return 1
   fi
-  if ! upgrade_backup "$backup_dir"; then
-    $compose start awg-forge || true
-    fail "could not create an upgrade backup"
+  if [[ "$(docker inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null)" != false ]]; then
+    fail "could not confirm the previous container is stopped"
+    "${base[@]}" start awg-forge || fail "could not restart the previous container"
+    return 1
+  fi
+  if ! upgrade_backup "$backup_dir" "$previous_image"; then
+    fail "could not complete the upgrade backup at $backup_dir"
+    "${base[@]}" start awg-forge || fail "could not restart the previous container"
+    return 1
+  fi
+  if ! (umask 077; set -o noclobber; printf '%s\n' "$backup_dir" >"$marker"); then
+    fail "could not record the recovery location at $backup_dir"
+    "${base[@]}" start awg-forge || fail "could not restart the previous container"
     return 1
   fi
   if $enable_sqlite || $create_missing_sqlite; then
-    enable_sqlite_env
+    if ! enable_sqlite_env || ! upgrade_compose_layout "$directory" "$data_path" "$compose" "${target_files[@]}"; then
+      fail "could not update SQLite settings with a safe Compose layout"
+      upgrade_rollback "$compose" "$backup_dir" "$previous_image" "$recreated" "$override" "$previous_warp_ready" "$baseline_warp_policy" && rm -f -- "$marker"
+      return 1
+    fi
   fi
-  if [[ "$database_mode" == "sqlite" ]] && ! migrate_sqlite "$compose"; then
-    upgrade_rollback "$compose" "$backup_dir" "$previous_image" "$recreated" || true
-    return 1
+  if [[ "$database_mode" == "sqlite" ]]; then
+    muted "Applying SQLite migrations..."
+    if ! migration_status="$( "${target[@]}" run --rm --no-deps --pull never -T awg-forge db migrate 2>/dev/null)" ||
+       ! grep -Fqx 'OK   database: sqlite' <<<"$migration_status" ||
+       ! schema="$(grep -Ex 'OK   schema: [1-9][0-9]*' <<<"$migration_status")"; then
+      fail "SQLite migration failed"
+      upgrade_rollback "$compose" "$backup_dir" "$previous_image" "$recreated" "$override" "$previous_warp_ready" "$baseline_warp_policy" && rm -f -- "$marker"
+      return 1
+    fi
   fi
 
   recreated=true
-  if ! $compose up -d --force-recreate awg-forge; then
-    upgrade_rollback "$compose" "$backup_dir" "$previous_image" "$recreated" || true
+  if ! "${target[@]}" up -d --no-deps --force-recreate --pull never --no-build awg-forge ||
+     ! upgrade_verify "$target_image" "$schema" fresh; then
+    fail "replacement container, WARP, or SQLite did not become ready"
+    local replacement_apply
+    if ! replacement_apply="$(upgrade_docker_env timeout -k 1s 4s docker inspect "$APP_NAME" |
+      upgrade_runtime_apply_setting)"; then
+      replacement_apply=unknown
+      # An unavailable container can still have a confirmed disabled apply mode.
+      if [[ "$target_apply" == false ]] &&
+         [[ "$(upgrade_target_runtime_apply "$target_image" "${target[@]}")" == false ]]; then
+        replacement_apply=false
+      fi
+    fi
+    upgrade_rollback "$compose" "$backup_dir" "$previous_image" "$recreated" "$override" "$previous_warp_ready" "$baseline_warp_policy" "$replacement_apply" && rm -f -- "$marker"
     return 1
   fi
-  if ! upgrade_verify "$database_mode"; then
-    upgrade_rollback "$compose" "$backup_dir" "$previous_image" "$recreated" || true
-    return 1
-  fi
+  rm -f -- "$marker" || return 1
+  upgrade_doctor
   ok "upgrade completed"
+  if jq -e '.mode == "controller"' "$DATA_DIR/state.json" >/dev/null 2>&1; then
+    muted "Sign in with the existing controller administrator credentials and second factor."
+  else
+    muted "If the Web UI asks you to sign in, use admin (or WEBUI_USERNAME if configured) with your existing password."
+  fi
   if [[ "$database_mode" == "sqlite" ]]; then
     ok "SQLite is enabled and migrated"
   fi
+)
+
+relay_compose() {
+  docker compose --project-name "awg-forge-relay-$relay_id" --project-directory "$relay_dir" -f "$1" "${@:2}"
 }
 
 # Node onboarding deliberately has no dependency on the interactive installer
@@ -1356,7 +1943,7 @@ join_require_prerequisites() {
   [[ "$(uname -s)" == Linux ]] || { join_fail "join requires Linux"; return 1; }
   [[ "${EUID:-$(id -u)}" -eq 0 ]] || { join_fail "join requires root"; return 1; }
   have docker || { join_fail "docker is not installed"; return 1; }
-  have timeout || { join_fail "join requires the timeout utility"; return 1; }
+  have timeout && have flock || { join_fail "join requires timeout and flock"; return 1; }
   timeout --foreground -k 5s 15s docker info >/dev/null 2>&1 || { join_fail "docker daemon is not reachable"; return 1; }
   timeout --foreground -k 5s 15s docker compose version >/dev/null 2>&1 || { join_fail "docker compose is not available"; return 1; }
   join_require_unlabelled_docker || return 1
@@ -1413,9 +2000,7 @@ join_capture_container_env() {
 
 join_write_fresh_files() {
   local workdir="$1" image="$2" container="$3" password session_secret
-  [[ ! -e "$workdir" ]] || { join_fail "--fresh requires an empty, non-existent --workdir"; return 1; }
   umask 077
-  mkdir -m 700 "$workdir" || return 1
   mkdir -m 700 "$workdir/data" || return 1
   chmod 700 "$workdir" "$workdir/data"
   password="$(random_hex 24)"
@@ -1515,8 +2100,14 @@ join_run() {
   trap 'join_signal 130' INT
   trap 'join_signal 143' TERM
   if "$fresh"; then
-    join_write_fresh_files "$workdir" "$image" "$container" || exit 1
+    mkdir -m 700 "$workdir" || exit 1
     JOIN_FRESH_WORKDIR="$workdir"
+  fi
+  cd "$workdir" || exit 1
+  lock_installation || exit 1
+  installation_ready_for_changes || exit 1
+  if "$fresh"; then
+    join_write_fresh_files "$workdir" "$image" "$container" || exit 1
     if [[ -n "$secret_fd" ]]; then
       join_run_helper "$((timeout_seconds + 30))s" --rm --cidfile "$JOIN_CIDFILE" -i --network host --env-file "$workdir/.env" -v "$workdir/data:/etc/awg-forge" "$image" "${node_args[@]}" || exit 1
     else
@@ -1550,11 +2141,374 @@ join_run() {
   exit 0
 }
 
-main() {
+
+relay_runtime_mount() {
+  local label
+  label="$(selinux_volume_suffix)"
+  if [[ -n "$label" ]]; then
+    # Compose sends this form via HostConfig.Binds, which preserves :Z.
+    # relay_main checks and creates the private source directory first.
+    printf '      - ./runtime:/var/lib/awg-forge-relay%s\n' "$label"
+    return
+  fi
+  cat <<'YAML'
+      - type: bind
+        source: ./runtime
+        target: /var/lib/awg-forge-relay
+        bind:
+          create_host_path: false
+YAML
+}
+
+relay_write_compose() {
+  local file="$1" runtime_mount
+  runtime_mount="$(relay_runtime_mount)" || return 1
+  cat > "$file" <<YAML
+services:
+  relay:
+    image: ghcr.io/astronaut808/awg-forge:${version#v}
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /run
+      - /etc/awg-forge
+    volumes:
+$runtime_mount
+    command: ["relay", "serve", "$relay_id", "$listen_port", "$target_host", "$target_port", "$local_ip", "$interface"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/udp-relay.sh", "status", "$relay_id", "$listen_port", "$target_host", "$target_port", "$local_ip", "$interface"]
+      interval: 2s
+      timeout: 10s
+      retries: 5
+    stop_grace_period: 40s
+    restart: unless-stopped
+    logging:
+      driver: local
+YAML
+}
+
+relay_validate() {
+  local image="$1"
+  shift
+  # A one-off Compose container would relabel the live container's private
+  # runtime directory on SELinux hosts. Validation only needs host networking.
+  docker run --rm --pull never --network host --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges --read-only --tmpfs /run --tmpfs /etc/awg-forge \
+    "$image" relay validate "$@"
+}
+
+relay_runtime_action() {
+  local file="$1" action="$2" args
+  args="$(relay_compose "$file" config --format json | jq -er '.services.relay.command | .[2:] | @tsv')" || return 1
+  local -a rule_args
+  read -r -a rule_args <<< "$args"
+  if [[ "$action" == status || "$action" == diagnose ]]; then
+    relay_compose "$file" ps || return 1
+    relay_compose "$file" exec -T relay /usr/local/bin/udp-relay.sh "$action" "${rule_args[@]}"
+    return
+  fi
+  relay_compose "$file" down || return 1
+  relay_compose "$file" run --no-deps --rm -T relay relay remove "${rule_args[@]}"
+}
+
+relay_stop_for_replacement() {
+  # Keep the last installed DNAT rule available to the new image. A legacy
+  # container can remove it on SIGTERM without clearing its conntrack entries.
+  relay_compose "$current" kill -s SIGKILL relay &&
+    relay_compose "$current" down &&
+    relay_runtime_action "$next" remove
+}
+
+# Both files use the same project. Compare service hashes because renaming
+# compose.next.yaml leaves the original config path in the container labels.
+relay_live_config() {
+  local containers
+  containers="$(docker ps -aq --filter "label=com.docker.compose.project=awg-forge-relay-$relay_id" \
+    --filter label=com.docker.compose.service=relay --filter label=com.docker.compose.oneoff=False)" || return 1
+  [[ -n "$containers" ]] || return 0
+  [[ "$containers" =~ ^[0-9a-f]+$ ]] || { fail "multiple containers found for relay $relay_id"; return 1; }
+  local actual file expected
+  actual="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$containers")" || return 1
+  for file in "$current" "$next"; do
+    [[ -f "$file" ]] || continue
+    expected="$(relay_compose "$file" config --hash relay)" || return 1
+    if [[ "$expected" == "relay $actual" && "$actual" =~ ^[0-9a-f]{64}$ ]]; then
+      printf '%s\n' "$file"
+      return
+    fi
+  done
+  fail "unexpected Compose configuration for relay $relay_id"
+  return 1
+}
+
+relay_restore() {
+  if ! relay_runtime_action "$current" status >/dev/null 2>&1; then
+    relay_compose "$current" up -d --force-recreate --wait --wait-timeout 45
+  fi
+}
+
+relay_remove_pending() {
+  local image
+  image="$(relay_compose "$next" config --images relay)" || return 1
+  # An interrupted pull can leave the draft before an image or container exists.
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    relay_runtime_action "$next" remove || return 1
+  fi
+}
+
+relay_remove_installation() {
+  local live="$1" cleanup_config="$current" image
+  [[ -f "$current" || -f "$next" ]] || return 0
+  if [[ -f "$next" ]]; then
+    image="$(relay_compose "$next" config --images relay)" || return 1
+    if [[ "$live" == "$next" ]] || docker image inspect "$image" >/dev/null 2>&1; then
+      cleanup_config="$next"
+    fi
+  fi
+  if [[ "$cleanup_config" == "$next" && "$live" == "$current" ]]; then
+    relay_stop_for_replacement || return 1
+  elif [[ -f "$cleanup_config" ]]; then
+    relay_runtime_action "$cleanup_config" remove || return 1
+  fi
+  if [[ -d "$relay_dir/runtime" ]]; then
+    rmdir -- "$relay_dir/runtime" || return 1
+  fi
+  rm -f -- "$current" "$next" || return 1
+  rmdir -- "$relay_dir"
+}
+
+relay_recover_update() {
+  local live
+  live="$(relay_live_config)" || return 1
+  if [[ "$live" == "$next" ]] && relay_runtime_action "$next" status >/dev/null 2>&1; then
+    mv -f -- "$next" "$current" || return 1
+    ok "recovered the new configuration for relay $relay_id"
+    return
+  fi
+  if [[ "$live" == "$next" ]]; then
+    relay_runtime_action "$next" remove || return 1
+  elif [[ -z "$live" ]]; then
+    relay_remove_pending || return 1
+  fi
+  if [[ -f "$current" ]]; then
+    relay_restore || return 1
+  fi
+  rm -- "$next"
+}
+
+relay_check_local_awg_ports() {
+  local port="$1" containers container data_dir state_file occupied
+  local -a state_files=("$INSTALL_DIR_DEFAULT/data/state.json")
+  containers="$(docker ps -aq --filter label=com.docker.compose.service=awg-forge)" || return 1
+  for container in $containers; do
+    data_dir="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/etc/awg-forge"}}{{.Source}}{{end}}{{end}}' "$container")" || return 1
+    if [[ "$data_dir" == /* ]]; then
+      state_files+=("$data_dir/state.json")
+    fi
+  done
+  for state_file in "${state_files[@]}"; do
+    [[ -f "$state_file" ]] || continue
+    occupied="$(jq -r --argjson port "$port" 'any(.tunnels[]; .listen_port == $port)' "$state_file")" ||
+      { fail "cannot inspect local AWG Forge listen ports"; return 1; }
+    if [[ "$occupied" == true ]]; then
+      fail "UDP port $port is configured on the local AWG Forge server"
+      return 1
+    fi
+  done
+}
+
+relay_main() (
+  local action=apply relay_id="" version="" listen_port="" destination="" target_host target_ip target_port
+  local route local_ip interface relay_root=/opt/awg-forge-relays relay_dir current next
+  case "${1:-}" in
+    status|diagnose|remove) action="$1"; shift ;;
+  esac
+  while (( $# > 0 )); do
+    if (( $# < 2 )); then
+      fail "missing value for $1"
+      return 1
+    fi
+    case "$1" in
+      --id) relay_id="$2" ;;
+      --version) version="$2" ;;
+      --listen-port) listen_port="$2" ;;
+      --target) destination="$2" ;;
+      *) fail "unknown relay option $1"; return 1 ;;
+    esac
+    shift 2
+  done
+  if [[ ! "$relay_id" =~ ^[0-9a-f]{16}$ ]]; then
+    fail "relay --id must contain 16 lowercase hexadecimal characters"
+    return 1
+  fi
+  if [[ "$(uname -s)" != Linux ]] || ! running_as_root; then
+    fail "run the relay installer as root on Linux"
+    return 1
+  fi
+  if [[ "$action" == apply ]]; then
+    if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ||
+      ! "$listen_port" =~ ^[1-9][0-9]{0,4}$ ||
+      ! "$destination" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,253}:[1-9][0-9]{0,4}$ ]]; then
+      fail "usage: install.sh relay --id ID --version vX.Y.Z --listen-port PORT --target HOST:PORT"
+      return 1
+    fi
+    target_host="${destination%:*}"
+    target_port="${destination##*:}"
+    if (( listen_port > 65535 || target_port > 65535 )); then
+      fail "UDP ports must be between 1 and 65535"
+      return 1
+    fi
+    if [[ "$(uname -m)" != x86_64 ]]; then
+      fail "official relay images currently support x86_64 only"
+      return 1
+    fi
+    ensure_host_dependencies relay || return 1
+  else
+    local dependency
+    for dependency in docker flock jq; do
+      have "$dependency" || { fail "relay installer requires $dependency"; return 1; }
+    done
+    host_compose_available relay || { fail "relay installer requires Docker Compose v2"; return 1; }
+  fi
+  local docker_endpoint
+  if ! docker_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" ||
+    [[ "$docker_endpoint" != unix://* || "${DOCKER_HOST:-unix://}" != unix://* ]]; then
+    fail "relay installer requires a local Docker daemon"
+    return 1
+  fi
+  local -x COMPOSE_REMOVE_ORPHANS=false
+  umask 077
+  if [[ -L "$relay_root" || ( -e "$relay_root" && ! -d "$relay_root" ) ]]; then
+    fail "invalid relay installation directory"
+    return 1
+  fi
+  mkdir -p -- "$relay_root"
+  if [[ "$(stat -c '%u:%a' "$relay_root")" != 0:700 || -L "$relay_root/.lock" ]]; then
+    fail "relay installation directory must be root-owned with mode 0700"
+    return 1
+  fi
+  exec 9>"$relay_root/.lock"
+  flock -x -w 30 9 || { fail "relay installer is busy"; return 1; }
+
+  relay_dir="$relay_root/$relay_id"
+  current="$relay_dir/compose.yaml"
+  next="$relay_dir/compose.next.yaml"
+  if [[ -L "$relay_dir" || -L "$current" || -L "$next" ||
+    ( -e "$current" && ! -f "$current" ) || ( -e "$next" && ! -f "$next" ) ]]; then
+    fail "unexpected relay installation files; inspect $relay_dir"
+    return 1
+  fi
+  if [[ -L "$relay_dir/runtime" ]] ||
+    { [[ -e "$relay_dir/runtime" ]] && [[ ! -d "$relay_dir/runtime" || "$(stat -c '%u:%a' "$relay_dir/runtime")" != 0:700 ]]; }; then
+    fail "relay runtime directory must be root-owned with mode 0700; inspect $relay_dir"
+    return 1
+  fi
+  local live=""
+  if [[ -f "$next" ]]; then
+    if [[ "$action" == apply ]]; then
+      relay_recover_update || { fail "could not recover relay update; inspect $relay_dir"; return 1; }
+    else
+      live="$(relay_live_config)" || return 1
+    fi
+  fi
+  case "$action" in
+    status|diagnose)
+      if [[ -f "$next" ]]; then
+        warn "relay update was interrupted; run the install command again to recover"
+        [[ -n "$live" ]] || { fail "relay has no container"; return 1; }
+      else
+        live="$current"
+      fi
+      [[ -f "$live" ]] || { fail "relay is not installed"; return 1; }
+      relay_runtime_action "$live" "$action"
+      return
+      ;;
+    remove)
+      relay_remove_installation "$live"
+      return
+      ;;
+  esac
+  if [[ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]]; then
+    fail "enable IPv4 forwarding on the host before installing a relay"
+    return 1
+  fi
+  if [[ "$target_host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    target_ip="$target_host"
+    route="$(ip -4 route get "$target_ip")" || return 1
+    local_ip="$(route_field "$route" src)"
+    interface="$(route_field "$route" dev)"
+    if [[ ! "$local_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ||
+      ! "$interface" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$ ||
+      "$route" == local\ * || "$local_ip" == "$target_ip" ]]; then
+      fail "target must be routed through a non-local IPv4 interface"
+      return 1
+    fi
+  else
+    local_ip=auto
+    interface=auto
+  fi
+
+  relay_check_local_awg_ports "$listen_port" || return 1
+
+  mkdir -p -- "$relay_dir/runtime" || return 1
+  local draft
+  draft="$(mktemp "$relay_dir/.compose.XXXXXX")" || return 1
+  trap 'rm -f -- "$draft"' EXIT
+  relay_write_compose "$draft" && mv -f -- "$draft" "$next" || return 1
+  trap - EXIT
+  if ! relay_compose "$next" pull; then
+    rm -- "$next"
+    return 1
+  fi
+  if [[ -f "$current" ]] && cmp -s -- "$current" "$next"; then
+    rm -- "$next"
+    if relay_compose "$current" exec -T relay /usr/local/bin/udp-relay.sh status "$relay_id" "$listen_port" "$target_host" "$target_port" "$local_ip" "$interface" >/dev/null 2>&1; then
+      ok "relay $relay_id is already active"
+      return
+    fi
+    relay_compose "$current" up -d --force-recreate --wait --wait-timeout 45
+    return
+  fi
+  if ! relay_validate "ghcr.io/astronaut808/awg-forge:${version#v}" \
+    "$relay_id" "$listen_port" "$target_host" "$target_port" "$local_ip" "$interface"; then
+    rm -- "$next"
+    return 1
+  fi
+  if [[ -f "$current" ]]; then
+    if ! relay_stop_for_replacement; then
+      if relay_restore; then rm -- "$next"; else fail "previous relay could not be restarted"; fi
+      return 1
+    fi
+  fi
+  if relay_compose "$next" up -d --wait --wait-timeout 45 && mv -f -- "$next" "$current"; then
+    ok "relay $relay_id is active"
+    return
+  fi
+  if ! relay_runtime_action "$next" remove; then
+    fail "could not clean up the failed relay; inspect $relay_dir"
+    return 1
+  fi
+  if [[ -f "$current" ]]; then
+    relay_restore || { fail "previous relay could not be restarted"; return 1; }
+  fi
+  rm -- "$next"
+  return 1
+)
+
+
+main() (
   if [[ "${1:-}" == join || "${1:-}" == rebind ]]; then
     local join_action="$1"
     shift
     join_run "$join_action" "$@"
+    return
+  fi
+  if [[ "${1:-}" == "relay" ]]; then
+    shift
+    relay_main "$@"
     return
   fi
   if [[ "${1:-}" == "upgrade" ]]; then
@@ -1566,7 +2520,7 @@ main() {
     return
   fi
   if (( $# != 0 )); then
-    fail "usage: install.sh [upgrade]"
+    fail "usage: install.sh [upgrade|relay|join|rebind]"
     exit 1
   fi
   bold "awg-forge quick installer"
@@ -1588,11 +2542,13 @@ main() {
   local compose
   compose="$(compose_cmd)"
   ok "$compose found"
-  prepare_workdir
+  prepare_workdir || return 1
+  lock_installation || return 1
+  installation_ready_for_changes || return 1
 
   handle_existing_install "$compose"
   if [[ "$INSTALL_ACTION" == "upgrade" ]]; then
-    upgrade_main
+    upgrade_locked "$compose"
     return
   fi
   cleanup_stale_interfaces
@@ -1709,17 +2665,7 @@ main() {
   local profile="existing state"
   local tunnel_name="" listen_port="" ipv4_subnet="" dns="" allowed_ips="" keepalive="" mtu=""
   if ! $existing_state; then
-    printf '\n'
-    bold "Protocol profile"
-    printf '1) AmneziaWG Legacy / 1.0\n'
-    printf '2) AmneziaWG 1.5\n'
-    printf '3) AmneziaWG 2.0\n'
-    local profile_choice
-    profile_choice="$(prompt "Choose profile" "3")"
-    while ! profile="$(profile_from_choice "$profile_choice")"; do
-      warn "Choose 1, 2, or 3"
-      profile_choice="$(prompt "Choose profile" "3")"
-    done
+    profile="$(choose_install_profile)" || exit 1
 
     printf '\n'
     bold "Tunnel defaults"
@@ -1744,6 +2690,12 @@ main() {
         warn "Port must be 1..65535"
         listen_port="$(prompt "AmneziaWG UDP listen port" "$(profile_default_port "$profile")")"
       done
+      local relay_ports
+      relay_ports="$(managed_relay_ports)" || exit 1
+      if [[ "$relay_ports" == *" $listen_port "* ]]; then
+        fail "UDP port $listen_port is reserved by an awg-forge relay"
+        exit 1
+      fi
       if port_in_use_udp "$listen_port"; then
         warn "UDP port $listen_port appears to be in use"
       fi
@@ -1752,7 +2704,11 @@ main() {
     dns="$(prompt "DNS" "1.1.1.1")"
     allowed_ips="$(prompt "Allowed IPs" "0.0.0.0/0")"
     keepalive="$(prompt "Persistent keepalive" "0")"
-    mtu="$(prompt "MTU, 0 means Auto" "0")"
+    if [[ "$profile" == "awg_3" ]]; then
+      mtu="$(prompt "MTU, 0 uses the 3.x default of 1280" "0")"
+    else
+      mtu="$(prompt "MTU, 0 means Auto" "0")"
+    fi
   fi
 
   printf '\n'
@@ -1791,6 +2747,9 @@ main() {
   fi
   backup_existing_env
   write_env "$webui_host" "$webui_port" "$password" "$session_secret" "$external_interface" "$INSTALL_ACTION"
+  if ! $existing_state; then
+    set_env_value SERVER_NAME "$server_name"
+  fi
   if [[ "$INSTALL_ACTION" == "fresh" ]]; then
     chmod 600 "$ENV_FILE" || true
   fi
@@ -1808,7 +2767,7 @@ main() {
   if ! $existing_state; then
     printf '\n'
     bold "Initialize state"
-    initialize_state "$server_host" "$tunnel_name" "$listen_port" "$external_interface" "$ipv4_subnet" "$dns" "$allowed_ips" "$keepalive" "$mtu" "$profile" "$server_name"
+    initialize_state "$server_host" "$tunnel_name" "$listen_port" "$external_interface" "$ipv4_subnet" "$dns" "$allowed_ips" "$keepalive" "$mtu" "$profile"
 
     printf '\n'
     bold "Configure Web UI TLS"
@@ -1857,7 +2816,7 @@ main() {
   else
     print_next_steps "$server_host" "$webui_host" "$webui_port" "" "$profile" "$compose"
   fi
-}
+)
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   main "$@"

@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,14 +42,18 @@ func safeRestorePath(root, archivePath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if clean == storage.StateLockFileName || clean == storage.StateMutationLockFileName || clean == storage.RestorePendingFileName {
+	top, _, _ := strings.Cut(clean, "/")
+	if top == storage.StateLockFileName || top == storage.StateMutationLockFileName || top == storage.RestorePendingFileName {
 		return "", errors.New("backup contains reserved state lock path")
 	}
-	if clean == storage.NodeRecoveryJournalFileName || strings.HasPrefix(clean, storage.NodeRecoveryJournalFileName+"/") {
+	if top == storage.NodeRecoveryJournalFileName {
 		return "", errors.New("backup contains reserved node recovery path")
 	}
-	if clean == "backups" || strings.HasPrefix(clean, "backups/") {
+	if top == "backups" {
 		return "", errors.New("backup contains reserved backup history path")
+	}
+	if top == restoreStagingName || strings.HasPrefix(top, ".restore-tmp-") || strings.HasPrefix(top, ".restore-old-") {
+		return "", errors.New("backup contains reserved restore staging path")
 	}
 	dst := filepath.Join(root, filepath.FromSlash(clean))
 	rel, err := filepath.Rel(root, dst)
@@ -140,41 +146,61 @@ func replaceRestoredState(files []restoreFile, state config.State) ([]restoreFil
 	return nil, errors.New("validated backup state.json is missing")
 }
 
+const restoreStagingName = ".restore-pending"
+
 func restoreFiles(root string, files []restoreFile) error {
 	return restoreFilesWithAudit(root, files, filepath.Join(root, "audit.log"))
 }
 
 func restoreFilesWithRename(root string, files []restoreFile, rename func(string, string) error) error {
-	return restoreFilesWithRenameAndAudit(root, files, rename, filepath.Join(root, "audit.log"))
+	return restoreFilesWithOperations(root, files, rename, os.RemoveAll, filepath.Join(root, "audit.log"))
 }
 
 func restoreFilesWithAudit(root string, files []restoreFile, auditPath string) error {
-	return restoreFilesWithRenameAndAudit(root, files, os.Rename, auditPath)
+	return restoreFilesWithOperations(root, files, os.Rename, os.RemoveAll, auditPath)
 }
 
-func restoreFilesWithRenameAndAudit(root string, files []restoreFile, rename func(string, string) error, auditPath string) error {
+func restoreFilesWithOperations(root string, files []restoreFile, rename func(string, string) error, removeAll func(string) error, auditPath string) (err error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
 	if err := os.Chmod(root, 0700); err != nil {
 		return err
 	}
-	preserve, err := auditRestorePreserveNames(root, auditPath)
+	if err := checkRestoreStagingAbsent(root); err != nil {
+		return err
+	}
+	preserved, err := auditRestorePreserveNames(root, auditPath)
 	if err != nil {
 		return err
 	}
-	if err := validatePreservedRootCollisions(files, preserve); err != nil {
+	if err := validatePreservedRootCollisions(files, preserved); err != nil {
 		return err
 	}
 
-	tmp, err := os.MkdirTemp(root, ".restore-tmp-")
-	if err != nil {
-		return err
+	staging := filepath.Join(root, restoreStagingName)
+	if err := os.Mkdir(staging, 0700); err != nil {
+		return fmt.Errorf("could not create restore staging directory: %w", err)
 	}
-	old, err := os.MkdirTemp(root, ".restore-old-")
-	if err != nil {
-		_ = os.RemoveAll(tmp)
-		return err
+	retain, committed := false, false
+	defer func() {
+		if retain {
+			return
+		}
+		if cleanupErr := removeAll(staging); cleanupErr != nil {
+			if committed {
+				slog.Warn("restore completed but could not remove staging directory", "directory", staging, "error", cleanupErr)
+				return
+			}
+			err = errors.Join(err, cleanupErr)
+		}
+	}()
+
+	tmp, old := filepath.Join(staging, "new"), filepath.Join(staging, "old")
+	for _, dir := range []string{tmp, old} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			return err
+		}
 	}
 	for _, file := range files {
 		dst, err := safeRestorePath(tmp, file.Path)
@@ -188,52 +214,38 @@ func restoreFilesWithRenameAndAudit(root string, files []restoreFile, rename fun
 			return err
 		}
 	}
-	if err := os.Chmod(tmp, 0700); err != nil {
-		return err
-	}
 
-	if err := os.Chmod(old, 0700); err != nil {
+	// Keep the current state visible until its atomic replacement. Preserve a
+	// recovery copy alongside the moved files if their rollback fails.
+	const stateName = "state.json"
+	currentState := filepath.Join(root, stateName)
+	if err := copyPrivateFileIfExists(currentState, filepath.Join(old, stateName)); err != nil {
 		return err
 	}
-	stateName := "state.json"
-	currentStatePath := filepath.Join(root, stateName)
-	stagedStatePath := filepath.Join(tmp, stateName)
-	if err := copyPrivateFileIfExists(currentStatePath, filepath.Join(old, stateName)); err != nil {
-		return err
-	}
-	skip := append([]string{filepath.Base(tmp), filepath.Base(old), storage.StateLockFileName, storage.StateMutationLockFileName, storage.RestorePendingFileName, "backups", stateName}, preserve...)
-	if err := moveRootEntries(root, old, rename, skip...); err != nil {
-		rollbackErr := moveRootEntries(old, root, rename, stateName)
-		if rollbackErr == nil {
-			_ = os.RemoveAll(tmp)
-			_ = os.RemoveAll(old)
-			return err
+	skip := append([]string{restoreStagingName, storage.StateLockFileName, storage.StateMutationLockFileName, storage.RestorePendingFileName, "backups", stateName}, preserved...)
+	movedOld, moveErr := moveRootEntries(root, old, rename, skip)
+	rollback := func(cause error, movedNew []string) error {
+		if cleanupErr := undoMoves(root, tmp, movedNew, rename); cleanupErr != nil {
+			retain = true
+			return errors.Join(cause, fmt.Errorf("rollback cleanup failed; previous data retained in %s: %w", old, cleanupErr))
 		}
-		return errors.Join(err, fmt.Errorf("rollback failed: %w", rollbackErr))
-	}
-	rollback := func(cause error) error {
-		if cleanupErr := removeRootEntries(root, skip...); cleanupErr != nil {
-			return errors.Join(cause, fmt.Errorf("rollback cleanup failed: %w", cleanupErr))
+		if rollbackErr := undoMoves(old, root, movedOld, rename); rollbackErr != nil {
+			retain = true
+			return errors.Join(cause, fmt.Errorf("rollback failed; previous data retained in %s: %w", old, rollbackErr))
 		}
-		if rollbackErr := moveRootEntries(old, root, rename, stateName); rollbackErr != nil {
-			return errors.Join(cause, fmt.Errorf("rollback failed: %w", rollbackErr))
-		}
-		_ = os.RemoveAll(tmp)
-		_ = os.RemoveAll(old)
 		return cause
 	}
-	if err := moveRootEntries(tmp, root, rename, stateName); err != nil {
-		return rollback(err)
+	if moveErr != nil {
+		return rollback(moveErr, nil)
 	}
-	if err := rename(stagedStatePath, currentStatePath); err != nil {
-		return rollback(err)
+	movedNew, moveErr := moveRootEntries(tmp, root, rename, []string{stateName})
+	if moveErr != nil {
+		return rollback(moveErr, movedNew)
 	}
-	if err := os.RemoveAll(tmp); err != nil {
-		return err
+	if err := rename(filepath.Join(tmp, stateName), currentState); err != nil {
+		return rollback(err, movedNew)
 	}
-	if err := os.RemoveAll(old); err != nil {
-		return err
-	}
+	committed = true
 	return nil
 }
 
@@ -329,44 +341,35 @@ func copyPrivateFileIfExists(src, dst string) error {
 	return os.WriteFile(dst, b, 0600)
 }
 
-func removeRootEntries(root string, skipNames ...string) error {
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return err
-	}
-	skip := map[string]bool{}
-	for _, name := range skipNames {
-		skip[name] = true
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if skip[name] {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
-			return err
+func undoMoves(src, dst string, moved []string, rename func(string, string) error) error {
+	var rollbackErr error
+	for i := len(moved) - 1; i >= 0; i-- {
+		name := moved[i]
+		target := filepath.Join(dst, name)
+		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("could not safely restore %s", target))
+		} else if err := rename(filepath.Join(src, name), target); err != nil {
+			rollbackErr = errors.Join(rollbackErr, err)
 		}
 	}
-	return nil
+	return rollbackErr
 }
 
-func moveRootEntries(src, dst string, rename func(string, string) error, skipNames ...string) error {
+func moveRootEntries(src, dst string, rename func(string, string) error, skip []string) ([]string, error) {
 	entries, err := os.ReadDir(src)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	skip := map[string]bool{}
-	for _, name := range skipNames {
-		skip[name] = true
-	}
+	moved := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if skip[name] {
+		if slices.Contains(skip, name) {
 			continue
 		}
 		if err := rename(filepath.Join(src, name), filepath.Join(dst, name)); err != nil {
-			return err
+			return moved, err
 		}
+		moved = append(moved, name)
 	}
-	return nil
+	return moved, nil
 }

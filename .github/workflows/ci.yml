@@ -18,7 +18,7 @@ concurrency:
 jobs:
   backend:
     name: Go checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -35,8 +35,10 @@ jobs:
       - name: Check formatting
         run: test -z "$(gofmt -l .)"
 
-      - name: Download modules
-        run: go mod download
+      - name: Verify Go module manifests and checksums
+        run: |
+          make mod-check
+          git diff --exit-code -- go.mod go.sum
 
       - name: Test
         run: go test ./...
@@ -53,11 +55,11 @@ jobs:
       - name: Lint Go
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: v2.14.0
+          version: v2.15.0
 
   frontend:
     name: UI checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -66,7 +68,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -74,16 +76,36 @@ jobs:
       - name: Set up Deno
         uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
-          deno-version: v2.x
+          deno-version: v2.9.8
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24.21.0
+          node-version: 26.13.1
+          package-manager-cache: false
           cache: npm
+
+      - name: Set up npm
+        env:
+          NPM_VERSION: "12.2.3"
+          NPM_SHA512: "a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5"
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL "https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz" -o "$work/npm.tgz"
+          echo "$NPM_SHA512  $work/npm.tgz" | sha512sum -c -
+          prefix=$(mktemp -d "$RUNNER_TEMP/awg-npm.XXXXXX")
+          tar -xzf "$work/npm.tgz" --strip-components=1 -C "$prefix"
+          ln -sf npm-cli.js "$prefix/bin/npm"
+          ln -sf npx-cli.js "$prefix/bin/npx"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
 
       - name: Install frontend dependencies
         run: npm ci
+
+      - name: Use locked project tools
+        run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Lint Markdown
         run: make lint-markdown
@@ -117,7 +139,7 @@ jobs:
     name: Go
     needs: [backend, frontend]
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Require all CI checks

@@ -77,6 +77,7 @@ for (const mode of ["standalone", "controller"] as const) {
         await page.getByRole("button", { name: m.controller.useRecovery, exact: true }).click();
         await page.getByLabel(m.controller.recoveryCode, { exact: true }).fill(recovery);
       } else {
+        await page.getByLabel(m.ui.username, { exact: true }).fill("admin");
         await page.getByLabel(m.login.password, { exact: true }).fill("browser-test-only");
       }
       await submit.click();

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "react";
 import * as api from "./api";
 import type { Messages } from "./i18n";
 import type { ClientCRUDOperationStatus, ClientCreateRequest, ClientDeleteRequest, NodeProjection, NodeView } from "./types";
@@ -142,19 +142,19 @@ export function RemoteClientCRUD({ node, controllerID, view, updated, unauthoriz
   const statusText = operation ? { queued: m.fleet.clientQueued, leased: m.fleet.clientApplying, reconciling: m.fleet.clientReconciling, succeeded: m.fleet.clientCommitted, conflict: m.fleet.refreshConflict, failed: m.fleet.clientFailed, expired: m.fleet.clientExpired, rejected: m.fleet.clientRejected }[operation.status] : "";
   if (!tunnels.length && !confirmation && !operation && !error) return null;
   const shown = confirmation || intent.current;
-  return <section class="stack" aria-label={m.fleet.remoteClientManagement}>
+  return <section className="stack" aria-label={m.fleet.remoteClientManagement}>
     <h2>{m.fleet.remoteClientManagement}</h2>
     <label>{m.fleet.remoteTunnel}<select aria-label={m.fleet.remoteTunnel} value={selectedTunnel?.id || ""} disabled={blocked} onChange={(event) => { setTunnelID(event.currentTarget.value); setConfirmation(null); }}>
       {tunnels.map((tunnel) => <option value={tunnel.id} key={tunnel.id}>{tunnel.name}</option>)}
     </select></label>
     <label>{m.fleet.remoteClientName}<input aria-label={m.fleet.remoteClientName} value={name} maxLength={64} disabled={blocked || !createSupported} onInput={(event) => setName(event.currentTarget.value)} /></label>
-    <button class="button" type="button" disabled={blocked || !createSupported || !clientName.test(name.trim())} onClick={beginCreate}>{m.fleet.remoteCreate}</button>
+    <button className="button" type="button" disabled={blocked || !createSupported || !clientName.test(name.trim())} onClick={beginCreate}>{m.fleet.remoteCreate}</button>
     <label>{m.fleet.remoteExistingClient}<select aria-label={m.fleet.remoteExistingClient} value={selectedClient?.id || ""} disabled={blocked || !deleteSupported} onChange={(event) => { setClient(event.currentTarget.value); setConfirmation(null); }}>
       {clients.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
     </select></label>
-    <button class="button" type="button" disabled={blocked || !deleteSupported || !selectedClient} onClick={beginDelete}>{m.fleet.remoteDelete}</button>
-    {(!createSupported || !deleteSupported) && <p class="muted">{m.fleet.clientUnsupported}</p>}
-    {shown && <div class="notice warn"><p>{shown.nodeName} · {shown.tunnelName} · {shown.clientName} · {shown.action === "create" ? m.fleet.remoteCreate : m.fleet.remoteDelete}</p><div class="actions"><button class="button" type="button" disabled={intent.current ? !retry : busy || inProgress || waiting || !enabled} onClick={() => void submit()}>{intent.current ? m.fleet.clientRetry : m.fleet.clientConfirm}</button><button class="button" type="button" disabled={Boolean(intent.current)} onClick={() => setConfirmation(null)}>{m.fleet.clientCancel}</button></div></div>}
-    {(error || statusText) && <p role="status" class={`notice ${error || operation?.status !== "succeeded" ? "warn" : ""}`}>{error || statusText}</p>}
+    <button className="button" type="button" disabled={blocked || !deleteSupported || !selectedClient} onClick={beginDelete}>{m.fleet.remoteDelete}</button>
+    {(!createSupported || !deleteSupported) && <p className="muted">{m.fleet.clientUnsupported}</p>}
+    {shown && <div className="notice warn"><p>{shown.nodeName} · {shown.tunnelName} · {shown.clientName} · {shown.action === "create" ? m.fleet.remoteCreate : m.fleet.remoteDelete}</p><div className="actions"><button className="button" type="button" disabled={intent.current ? !retry : busy || inProgress || waiting || !enabled} onClick={() => void submit()}>{intent.current ? m.fleet.clientRetry : m.fleet.clientConfirm}</button><button className="button" type="button" disabled={Boolean(intent.current)} onClick={() => setConfirmation(null)}>{m.fleet.clientCancel}</button></div></div>}
+    {(error || statusText) && <p role="status" className={`notice ${error || operation?.status !== "succeeded" ? "warn" : ""}`}>{error || statusText}</p>}
   </section>;
 }

@@ -32,6 +32,22 @@ Host networking — рекомендуемый production-режим для awg-
 После подготовки `.env` создай первый туннель и запусти сервис:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/astronaut808/awg-forge/master/install.sh -o install.sh
+chmod +x install.sh
+sudo ./install.sh
+```
+
+Подробнее: [Быстрая установка](quick-install.md).
+
+Для новой установки подготовь файл окружения и каталог данных.
+
+```bash
+(umask 077; cp -n .env.example .env; mkdir -p data)
+```
+
+Перед запуском задай надёжный `PASSWORD` в `.env`. Укажи случайный `SESSION_SECRET` или удали строку с примером, чтобы сервис сгенерировал секрет сам. Доступ на чтение `.env` должен быть только у учётной записи, которая управляет Compose.
+
+```bash
 docker compose run --rm --no-deps awg-forge init \
   --server-name MyServer \
   --server-host vpn.example.com \
@@ -63,6 +79,8 @@ http://127.0.0.1:51821
 ## Bridge Networking
 
 Bridge networking тоже может работать, но UDP-порты должны быть опубликованы до старта контейнера. Так как awg-forge позволяет создавать туннели в UI, нужно заранее опубликовать диапазон портов и создавать туннели только внутри него.
+
+`docker-compose.bridge.yml` использует те же `.env` и `data/`. Подготовь их по инструкции выше.
 
 ```bash
 docker compose -f docker-compose.bridge.yml run --rm --no-deps awg-forge init \

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/astronaut808/awg-forge/internal/config"
 	"github.com/astronaut808/awg-forge/internal/controlauth"
 	"github.com/google/uuid"
 )
@@ -16,7 +17,7 @@ import (
 func TestBrowserRefreshAdmissionRejectsUnauthenticatedCrossOriginAndInvalidJSON(t *testing.T) {
 	auth, closeDB, now := controllerServerTestAuth(t)
 	defer closeDB()
-	w := &web{controllerAuth: auth, sessions: []byte("test-session-secret")}
+	w := &web{cfg: config.Config{Password: "standalone-fixture"}, controllerAuth: auth, sessions: []byte("test-session-secret")}
 	handler := w.security(w.requireAuth(w.controllerNodesAPI))
 	node := uuid.NewString()
 	valid := `{"operation_id":"` + uuid.NewString() + `","idempotency_key":"` + uuid.NewString() + `","expected_state_epoch":"` + uuid.NewString() + `","expected_binding_epoch":1,"expected_desired_generation":1}`
