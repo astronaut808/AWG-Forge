@@ -30,5 +30,10 @@
     "npm": ">=11.20.0 <13"
   },
   "type": "module",
-  "packageManager": "npm@12.2.3"
+  "packageManager": "npm@12.2.3",
+  "overrides": {
+    "aislop": {
+      "tar": "8.1.2"
+    }
+  }
 }
