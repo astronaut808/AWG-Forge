@@ -68,8 +68,11 @@ jobs:
           make mod-check
           git diff --exit-code -- go.mod go.sum
 
+      - name: Audit frontend dependencies
+        run: npm audit --audit-level=high
+
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci --no-audit
 
       - name: Use locked project tools
         run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
