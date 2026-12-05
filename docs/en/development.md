@@ -18,6 +18,10 @@ missing. `make ci` includes Go, shell, and browser tests, linting, and the OpenA
 contract check. Run `make test-shell` to check the installer, upgrade, and
 uninstall scripts separately.
 
+GitHub CI runs `npm audit --audit-level=high` before installing frontend
+dependencies. High and Critical findings fail the job. Run the same command
+locally to check the lockfile.
+
 Edit the frontend in `web/` and regenerate the assets embedded in the Go binary
 with `npm run ui:build`.
 

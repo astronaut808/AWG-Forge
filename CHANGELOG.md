@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.21.3 - 2026-12-05
+
+### Security
+
+- Apply the Debian security updates for OpenSSL and shadow packages in the runtime image. [CVE-2026-107494](https://security-tracker.debian.org/tracker/CVE-2026-107494), [CVE-2026-124709](https://security-tracker.debian.org/tracker/CVE-2026-124709), [CVE-2026-135901](https://security-tracker.debian.org/tracker/CVE-2026-135901)
+- Update the development dependencies `tar` and `cross-spawn` to address npm audit findings.
+
 ## v0.21.2 - 2026-11-27
 
 ### Changed

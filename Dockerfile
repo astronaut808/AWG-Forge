@@ -50,9 +50,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     apt bash ca-certificates conntrack dumb-init iproute2 iptables nftables procps openresolv perl-base util-linux zlib1g \
   && rm -rf /var/lib/apt/lists/*
 
-# The pinned Debian base still needs the DSA-6657-1 security update.
-RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
-  && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
+# Keep installed runtime packages above the Debian security update floors.
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade \
+    libssl3t64 libzstd1 login.defs openssl openssl-provider-legacy passwd \
+  && check_version() { dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$1")" ge "$2"; } \
+  && check_version libssl3t64 '3.5.10-1~deb13u1' \
+  && check_version libzstd1 '1.5.7+dfsg-1+deb13u1' \
+  && check_version login.defs '1:4.17.4-2+deb13u1' \
+  && check_version openssl '3.5.10-1~deb13u1' \
+  && check_version openssl-provider-legacy '3.5.10-1~deb13u1' \
+  && check_version passwd '1:4.17.4-2+deb13u1' \
   && rm -rf /var/lib/apt/lists/*
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
