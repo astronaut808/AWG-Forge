@@ -171,7 +171,9 @@ func (s *Service) DeleteWarpConfig(ctx context.Context) error {
 			return
 		}
 		// Best-effort after the state was saved; a newer registration must not reuse this snapshot.
-		if err := unregisterWarp(ctx, warpToUnregister); err != nil {
+		unregisterCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := unregisterWarp(unregisterCtx, warpToUnregister); err != nil {
 			s.log("warn", "warp.unregister.failed", "WARP unregister failed", unregisterFields, err)
 		}
 	}()

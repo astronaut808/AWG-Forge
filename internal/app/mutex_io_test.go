@@ -127,6 +127,19 @@ func TestDeleteWarpConfigUnregistersOnceBestEffortAfterSave(t *testing.T) {
 	t.Cleanup(func() { unregisterWarp = original })
 	var calls []config.Warp
 	unregisterWarp = func(_ context.Context, w config.Warp) error {
+		initDone := make(chan error, 1)
+		go func() {
+			_, err := service.Init()
+			initDone <- err
+		}()
+		select {
+		case err := <-initDone:
+			if err != nil {
+				t.Errorf("Init during unregister: %v", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Error("Init blocked during unregister; the state lock is still held")
+		}
 		calls = append(calls, w)
 		return errors.New("network down")
 	}
