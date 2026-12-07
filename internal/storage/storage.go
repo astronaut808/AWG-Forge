@@ -21,9 +21,6 @@ func New(dir string) Store {
 }
 
 func (s Store) StatePath() string { return filepath.Join(s.dir, "state.json") }
-func (s Store) TunnelDir(tunnel string) string {
-	return filepath.Join(s.dir, "tunnels", tunnel)
-}
 func (s Store) safeTunnelDir(tunnel string) (string, error) {
 	tunnel, err := safePathComponent("tunnel", tunnel)
 	if err != nil {
