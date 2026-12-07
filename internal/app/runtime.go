@@ -611,53 +611,96 @@ func runtimeAWGShow(interfaceName string) (runtimeInterface, error) {
 	return parseRuntimeAWGShow(string(out)), nil
 }
 
+// awgShow is the test seam for ClientRuntimeSnapshot; never hold s.mu while calling it.
+var awgShow = runtimeAWGShow
+
 var handshakeAgePartRE = regexp.MustCompile(`(?i)(\d+)\s+(day|hour|minute|second)s?`)
 
 func (s *Service) ClientRuntimeSnapshot(state config.State) (config.State, map[string]map[string]ClientRuntimeStatus) {
+	type snapshotClient struct {
+		id        string
+		publicKey string
+	}
+	type snapshotTunnel struct {
+		id            string
+		interfaceName string
+		enabled       bool
+		clients       []snapshotClient
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if latest, err := s.initLocked(); err == nil {
 		state = latest
 	}
-	out := map[string]map[string]ClientRuntimeStatus{}
-	changed := false
-	now := time.Now().UTC()
+	var tunnels []snapshotTunnel
 	for _, tunnel := range state.Tunnels {
+		entry := snapshotTunnel{id: tunnel.ID, interfaceName: tunnel.InterfaceName, enabled: tunnel.Enabled}
+		for _, client := range tunnel.Clients {
+			entry.clients = append(entry.clients, snapshotClient{id: client.ID, publicKey: client.PublicKey})
+		}
+		tunnels = append(tunnels, entry)
+	}
+	s.mu.Unlock()
+	out := map[string]map[string]ClientRuntimeStatus{}
+	type lastSeenUpdate struct {
+		tunnelID string
+		clientID string
+		seenAt   time.Time
+	}
+	var updates []lastSeenUpdate
+	now := time.Now().UTC()
+	for _, tunnel := range tunnels {
 		clients := map[string]ClientRuntimeStatus{}
-		if !tunnel.Enabled {
-			out[tunnel.ID] = clients
+		out[tunnel.id] = clients
+		if !tunnel.enabled {
 			continue
 		}
-		show, err := runtimeAWGShow(tunnel.InterfaceName)
+		show, err := awgShow(tunnel.interfaceName)
 		if err != nil {
-			out[tunnel.ID] = clients
 			continue
 		}
-		ti, ok := tunnelIndexByID(state, tunnel.ID)
-		if !ok {
-			out[tunnel.ID] = clients
-			continue
-		}
-		for ci, client := range state.Tunnels[ti].Clients {
-			peer, ok := show.Peers[client.PublicKey]
+		for _, client := range tunnel.clients {
+			peer, ok := show.Peers[client.publicKey]
 			if !ok {
 				continue
 			}
 			seenAt := handshakeSeenAt(now, peer.LatestHandshake)
-			clients[client.ID] = ClientRuntimeStatus{
+			clients[client.id] = ClientRuntimeStatus{
 				Present:         true,
 				LatestHandshake: peer.LatestHandshake,
 				LastSeenAt:      seenAt,
 				RxBytes:         peer.RxBytes,
 				TxBytes:         peer.TxBytes,
 			}
-			if !seenAt.IsZero() && shouldUpdateClientLastSeen(client, seenAt) {
-				state.Tunnels[ti].Clients[ci].EverConnected = true
-				state.Tunnels[ti].Clients[ci].LastSeenAt = seenAt
-				changed = true
+			if !seenAt.IsZero() {
+				updates = append(updates, lastSeenUpdate{tunnelID: tunnel.id, clientID: client.id, seenAt: seenAt})
 			}
 		}
-		out[tunnel.ID] = clients
+	}
+	if len(updates) == 0 {
+		return state, out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if latest, err := s.initLocked(); err == nil {
+		state = latest
+	}
+	changed := false
+	for _, update := range updates {
+		ti, ok := tunnelIndexByID(state, update.tunnelID)
+		if !ok {
+			continue
+		}
+		for ci := range state.Tunnels[ti].Clients {
+			if state.Tunnels[ti].Clients[ci].ID != update.clientID {
+				continue
+			}
+			if shouldUpdateClientLastSeen(state.Tunnels[ti].Clients[ci], update.seenAt) {
+				state.Tunnels[ti].Clients[ci].EverConnected = true
+				state.Tunnels[ti].Clients[ci].LastSeenAt = update.seenAt
+				changed = true
+			}
+			break
+		}
 	}
 	if changed {
 		state.UpdatedAt = now

@@ -13,6 +13,7 @@ import (
 )
 
 var registerWarp = warp.Register
+var unregisterWarp = warp.Unregister
 
 type WarpSummary struct {
 	Configured          bool      `json:"configured"`
@@ -43,7 +44,19 @@ func (s *Service) RegisterWarp(ctx context.Context) (config.Warp, error) {
 		return config.Warp{}, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	previousWarp := config.Warp{}
+	unregisterFields := map[string]any(nil)
+	defer func() {
+		s.mu.Unlock()
+		if unregisterFields == nil {
+			return
+		}
+		unregisterCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := unregisterWarp(unregisterCtx, previousWarp); err != nil {
+			s.log("warn", "warp.unregister.failed", "Previous WARP unregister failed after re-registration", unregisterFields, err)
+		}
+	}()
 	state, err := s.initLocked()
 	if err != nil {
 		return config.Warp{}, err
@@ -52,7 +65,7 @@ func (s *Service) RegisterWarp(ctx context.Context) (config.Warp, error) {
 	if err != nil {
 		return config.Warp{}, err
 	}
-	previousWarp := previous.Warp
+	previousWarp = previous.Warp
 	now := time.Now().UTC()
 	registered.UpdatedAt = now
 	if registered.RegisteredAt.IsZero() {
@@ -82,11 +95,7 @@ func (s *Service) RegisterWarp(ctx context.Context) (config.Warp, error) {
 		}
 	}
 	if previousWarp.Registered() && previousWarp.DeviceID != state.Warp.DeviceID {
-		unregisterCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := warp.Unregister(unregisterCtx, previousWarp); err != nil {
-			s.log("warn", "warp.unregister.failed", "Previous WARP unregister failed after re-registration", warpAuditFields(previousWarp, previous), err)
-		}
+		unregisterFields = warpAuditFields(previousWarp, previous)
 	}
 	s.log("info", "warp.registered", "WARP registered", warpAuditFields(state.Warp, state), nil)
 	return state.Warp, nil
@@ -98,7 +107,19 @@ func (s *Service) ImportWarpConfig(text string) (config.Warp, error) {
 		return config.Warp{}, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	previousWarp := config.Warp{}
+	unregisterFields := map[string]any(nil)
+	defer func() {
+		s.mu.Unlock()
+		if unregisterFields == nil {
+			return
+		}
+		unregisterCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := unregisterWarp(unregisterCtx, previousWarp); err != nil {
+			s.log("warn", "warp.unregister.failed", "Previous WARP unregister failed after manual import", unregisterFields, err)
+		}
+	}()
 	state, err := s.initLocked()
 	if err != nil {
 		return config.Warp{}, err
@@ -133,11 +154,8 @@ func (s *Service) ImportWarpConfig(text string) (config.Warp, error) {
 		}
 	}
 	if previous.Warp.Registered() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := warp.Unregister(ctx, previous.Warp); err != nil {
-			s.log("warn", "warp.unregister.failed", "Previous WARP unregister failed after manual import", warpAuditFields(previous.Warp, previous), err)
-		}
+		previousWarp = previous.Warp
+		unregisterFields = warpAuditFields(previousWarp, previous)
 	}
 	s.log("info", "warp.imported", "WARP config imported", warpAuditFields(parsed, state), nil)
 	return state.Warp, nil
@@ -145,7 +163,18 @@ func (s *Service) ImportWarpConfig(text string) (config.Warp, error) {
 
 func (s *Service) DeleteWarpConfig(ctx context.Context) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	warpToUnregister := config.Warp{}
+	unregisterFields := map[string]any(nil)
+	defer func() {
+		s.mu.Unlock()
+		if unregisterFields == nil {
+			return
+		}
+		// Best-effort after the state was saved; a newer registration must not reuse this snapshot.
+		if err := unregisterWarp(ctx, warpToUnregister); err != nil {
+			s.log("warn", "warp.unregister.failed", "WARP unregister failed", unregisterFields, err)
+		}
+	}()
 	state, err := s.initLocked()
 	if err != nil {
 		return err
@@ -162,10 +191,8 @@ func (s *Service) DeleteWarpConfig(ctx context.Context) error {
 	}
 	unregister := state.Warp.Registered()
 	if unregister {
-		if err := warp.Unregister(ctx, state.Warp); err != nil {
-			s.log("warn", "warp.unregister.failed", "WARP unregister failed", warpAuditFields(state.Warp, state), err)
-			return err
-		}
+		warpToUnregister = state.Warp
+		unregisterFields = warpAuditFields(state.Warp, state)
 	}
 	interfaceName := state.Warp.RuntimeInterface()
 	state.Warp = config.Warp{InterfaceName: "warp0", MTU: 1280, PersistentKeepalive: 25}
