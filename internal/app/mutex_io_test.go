@@ -24,8 +24,9 @@ func TestClientRuntimeSnapshotDoesNotBlockConcurrentInit(t *testing.T) {
 	t.Cleanup(func() { awgShow = original })
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var startedOnce sync.Once
 	awgShow = func(string) (runtimeInterface, error) {
-		close(started)
+		startedOnce.Do(func() { close(started) })
 		<-release
 		return runtimeInterface{Peers: map[string]runtimePeer{}}, nil
 	}

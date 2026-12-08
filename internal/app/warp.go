@@ -194,13 +194,15 @@ func (s *Service) DeleteWarpConfig(ctx context.Context) error {
 	unregister := state.Warp.Registered()
 	if unregister {
 		warpToUnregister = state.Warp
-		unregisterFields = warpAuditFields(state.Warp, state)
 	}
 	interfaceName := state.Warp.RuntimeInterface()
 	state.Warp = config.Warp{InterfaceName: "warp0", MTU: 1280, PersistentKeepalive: 25}
 	state.UpdatedAt = time.Now().UTC()
 	if err := s.store.Save(state); err != nil {
 		return err
+	}
+	if unregister {
+		unregisterFields = warpAuditFields(warpToUnregister, state)
 	}
 	s.log("info", "warp.deleted", "WARP config deleted", map[string]any{"interface": interfaceName, "unregistered": unregister}, nil)
 	return nil
