@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS forge-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS forge-builder
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
@@ -14,7 +14,7 @@ RUN . ./build/amneziawg.refs \
   -ldflags="-s -w -X github.com/astronaut808/awg-forge/internal/buildinfo.Version=$AWG_FORGE_VERSION -X github.com/astronaut808/awg-forge/internal/buildinfo.Commit=$AWG_FORGE_COMMIT -X github.com/astronaut808/awg-forge/internal/buildinfo.AmneziaWGGoRef=$AMNEZIAWG_GO_REF -X github.com/astronaut808/awg-forge/internal/buildinfo.AmneziaWGToolsRef=$AMNEZIAWG_TOOLS_REF -X github.com/astronaut808/awg-forge/internal/buildinfo.AWG3Runtime=true" \
   -o /out/awg-forge ./cmd/awg-forge
 
-FROM golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS awg-go-builder
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS awg-go-builder
 RUN apt-get update && apt-get install -y --no-install-recommends git make ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY build/amneziawg.refs /tmp/amneziawg.refs
@@ -30,7 +30,7 @@ RUN bash /tmp/awg-forge/scripts/prepare-amneziawg-runtime.sh /src \
   && GOWORK=off GOFLAGS=-mod=readonly go test ./conn -run '^Test_splitCoalescedMessages' \
   && GOWORK=off GOFLAGS=-mod=readonly make && cp amneziawg-go /out-amneziawg-go
 
-FROM debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6 AS tools-builder
+FROM debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 AS tools-builder
 RUN apt-get update && apt-get install -y --no-install-recommends git make gcc libc6-dev pkg-config ca-certificates patch && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY build/amneziawg.refs /tmp/amneziawg.refs
@@ -52,14 +52,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Keep installed runtime packages above the Debian security update floors.
 RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade \
-    libssl3t64 libzstd1 login.defs openssl openssl-provider-legacy passwd \
+    libc-bin libc6 libssl3t64 libzstd1 login.defs openssl openssl-provider-legacy passwd zlib1g \
   && check_version() { dpkg --compare-versions "$(dpkg-query -W -f='${Version}' "$1")" ge "$2"; } \
+  && check_version libc-bin '2.41-12+deb13u6' \
+  && check_version libc6 '2.41-12+deb13u6' \
   && check_version libssl3t64 '3.5.10-1~deb13u1' \
   && check_version libzstd1 '1.5.7+dfsg-1+deb13u1' \
   && check_version login.defs '1:4.17.4-2+deb13u1' \
   && check_version openssl '3.5.10-1~deb13u1' \
   && check_version openssl-provider-legacy '3.5.10-1~deb13u1' \
   && check_version passwd '1:4.17.4-2+deb13u1' \
+  && check_version zlib1g '1:1.3.dfsg+really1.3.1-1+deb13u1' \
   && rm -rf /var/lib/apt/lists/*
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]

@@ -13,7 +13,11 @@ if existing_install_found; then
   exit 1
 fi
 
-handle_existing_install ""
+(
+  cleanup_stale_interfaces() { touch "$test_dir/checked-stale-interfaces"; }
+  handle_existing_install ""
+  [[ -f "$test_dir/checked-stale-interfaces" ]]
+)
 
 printf 'OK   clean install continues past existing-install detection\n'
 
@@ -45,6 +49,36 @@ prompt() {
 handle_existing_install ""
 
 printf 'OK   existing install still reaches the action selection\n'
+
+(
+  reinstall_dir="$test_dir/full-reinstall"
+  mkdir -p "$reinstall_dir/data"
+  cd "$reinstall_dir"
+  : > .env
+  : > docker-compose.yml
+  confirm() { return 0; }
+  prompt() { printf '2'; }
+  cleanup_existing_runtime() { :; }
+  cleanup_stale_interfaces() { touch "$reinstall_dir/checked-stale-interfaces"; }
+  docker() { printf '%s\n' "$*" > "$reinstall_dir/docker-command"; }
+  handle_existing_install "docker compose"
+  [[ ! -e "$reinstall_dir/checked-stale-interfaces" ]]
+  [[ "$(<"$reinstall_dir/docker-command")" == "compose rm --stop --force awg-forge" ]]
+  start_compose_service "docker compose"
+  [[ "$(<"$reinstall_dir/docker-command")" == "compose up -d --no-deps --force-recreate awg-forge" ]]
+
+  mkdir data
+  : > .env
+  : > docker-compose.yml
+  docker() { return 73; }
+  if handle_existing_install "docker compose"; then
+    printf 'FAIL   reinstall succeeded despite a Compose removal failure\n' >&2
+    exit 1
+  fi
+  [[ -f .env && -f docker-compose.yml && -d data ]]
+)
+
+printf 'OK   full reinstall removes only the awg-forge Compose service\n'
 
 prompt() {
   printf '3'
@@ -200,6 +234,22 @@ fi
 
 printf 'OK   installer prints an absolute password file path\n'
 
+(
+  ss_output="$test_dir/ss-output"
+  ss() { cat "$ss_output"; }
+  awk 'BEGIN { for (i = 0; i < 10000; i++) print "LISTEN 0 128 127.0.0.1:51821 0.0.0.0:*" }' >"$ss_output"
+  if ! port_in_use_tcp 51821 || ! port_in_use_udp 51821; then
+    printf 'FAIL a large socket listing was treated as a free port\n' >&2
+    exit 1
+  fi
+  : >"$ss_output"
+  if port_in_use_tcp 51821 || port_in_use_udp 51821; then
+    printf 'FAIL empty socket listing was treated as an occupied port\n' >&2
+    exit 1
+  fi
+)
+printf 'OK   port checks accept large socket listings and reject empty listings\n'
+
 random_u32() {
   printf '1'
 }
@@ -223,11 +273,11 @@ printf 'OK   automatic UDP port selection skips occupied ports\n'
 printf 'OK   automatic UDP port selection skips relay reservations\n'
 
 write_compose_if_missing
-if ! grep -A4 '^    logging:$' "$COMPOSE_FILE" | grep -qx '      driver: local'; then
+if ! grep -A4 '^    logging:$' "$COMPOSE_FILE" | grep -Fx '      driver: local' >/dev/null; then
   printf 'FAIL fresh managed Compose does not use bounded local logging\n' >&2
   exit 1
 fi
-if ! grep -A4 '^    logging:$' "$COMPOSE_FILE" | grep -qx '        max-size: "10m"'; then
+if ! grep -A4 '^    logging:$' "$COMPOSE_FILE" | grep -Fx '        max-size: "10m"' >/dev/null; then
   printf 'FAIL fresh managed Compose does not set a log size limit\n' >&2
   exit 1
 fi

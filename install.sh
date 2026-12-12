@@ -98,7 +98,7 @@ cleanup_stale_interfaces() {
   fi
   warn "existing AWG interfaces found: ${stale[*]}"
   muted "If they are leftovers from a previous awg-forge install, remove them before starting."
-  if ! confirm "Delete these interfaces now?" "y"; then
+  if ! confirm "Delete these interfaces now?" "n"; then
     warn "keeping existing interfaces; new install may reuse stale runtime state"
     return
   fi
@@ -397,7 +397,7 @@ detect_public_ip() {
 port_in_use_tcp() {
   local port="$1"
   if have ss; then
-    ss -H -ltn "sport = :$port" 2>/dev/null | grep -q .
+    ss -H -ltn "sport = :$port" 2>/dev/null | grep . >/dev/null
     return
   fi
   return 1
@@ -406,7 +406,7 @@ port_in_use_tcp() {
 port_in_use_udp() {
   local port="$1"
   if have ss; then
-    ss -H -lun "sport = :$port" 2>/dev/null | grep -q .
+    ss -H -lun "sport = :$port" 2>/dev/null | grep . >/dev/null
     return
   fi
   return 1
@@ -498,18 +498,6 @@ state_tunnels() {
   ' "$file"
 }
 
-state_interfaces() {
-  local file="$1"
-  [[ -f "$file" ]] || return 0
-  awk '
-    /"interface_name":/ {
-      iface=$2
-      gsub(/[",]/, "", iface)
-      if (iface != "") print iface
-    }
-  ' "$file"
-}
-
 iptables_delete_all() {
   local table="$1"
   shift
@@ -548,28 +536,6 @@ cleanup_interface() {
   fi
 }
 
-cleanup_orphan_interfaces() {
-  local state_file="${1:-}"
-  local known=" "
-  local iface
-  if [[ -n "$state_file" && -f "$state_file" ]]; then
-    while IFS= read -r iface; do
-      [[ -n "$iface" ]] || continue
-      known+="$iface "
-    done < <(state_interfaces "$state_file")
-  fi
-  while IFS= read -r iface; do
-    [[ -n "$iface" ]] || continue
-    if [[ "$known" == *" $iface "* ]]; then
-      continue
-    fi
-    warn "found runtime interface without state cleanup context: $iface"
-    cleanup_interface "$iface"
-    iptables_delete_all "" FORWARD -i "$iface" -j ACCEPT
-    iptables_delete_all "" FORWARD -o "$iface" -j ACCEPT
-  done < <(awg_like_interfaces)
-}
-
 cleanup_existing_runtime() {
   local state external_interface
   external_interface="$(env_value EXTERNAL_INTERFACE)"
@@ -582,10 +548,8 @@ cleanup_existing_runtime() {
       cleanup_tunnel_rules "$iface" "$port" "$subnet" "$external_interface"
       cleanup_interface "$iface"
     done < <(state_tunnels "$state")
-    cleanup_orphan_interfaces "$state"
   else
-    warn "state file not found; cleaning AWG-like runtime interfaces only"
-    cleanup_orphan_interfaces
+    warn "state file not found; previous runtime interfaces could not be identified"
   fi
 }
 
@@ -596,18 +560,18 @@ existing_install_found() {
 backup_existing_install() {
   local backup_dir
   backup_dir="reinstall-backup-$(date -u +%Y%m%d-%H%M%S)"
-  mkdir -p "$backup_dir"
+  mkdir -p "$backup_dir" || return 1
   local copied=false
   if [[ -f "$ENV_FILE" ]]; then
-    cp -a "$ENV_FILE" "$backup_dir/"
+    cp -a "$ENV_FILE" "$backup_dir/" || return 1
     copied=true
   fi
   if [[ -f "$COMPOSE_FILE" ]]; then
-    cp -a "$COMPOSE_FILE" "$backup_dir/"
+    cp -a "$COMPOSE_FILE" "$backup_dir/" || return 1
     copied=true
   fi
   if [[ -d "$DATA_DIR" ]]; then
-    cp -a "$DATA_DIR" "$backup_dir/"
+    cp -a "$DATA_DIR" "$backup_dir/" || return 1
     copied=true
   fi
   if $copied; then
@@ -623,24 +587,43 @@ full_reinstall() {
   warn "full reinstall removes local state and generated configs from this install directory"
   muted "Existing clients will need fresh configs after reinstall."
   confirm "Create backup and reinstall from scratch?" "n" || exit 1
-  backup_existing_install
+  backup_existing_install || return 1
 
   if [[ -n "$compose" && -f "$COMPOSE_FILE" ]]; then
-    $compose down --remove-orphans || true
-    ok "docker compose stopped"
-  elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$APP_NAME"; then
-    docker rm -f "$APP_NAME" >/dev/null 2>&1 || true
-    ok "container removed"
+    if ! $compose rm --stop --force "$APP_NAME"; then
+      fail "could not stop and remove awg-forge; reinstall cancelled"
+      return 1
+    fi
+    ok "awg-forge container removed if it existed"
+  else
+    local containers
+    if ! containers="$(docker ps -a --format '{{.Names}}')"; then
+      fail "could not check for awg-forge containers; reinstall cancelled"
+      return 1
+    fi
+    if grep -Fqx -- "$APP_NAME" <<< "$containers"; then
+      if ! docker rm -f "$APP_NAME"; then
+        fail "could not stop and remove awg-forge; reinstall cancelled"
+        return 1
+      fi
+      ok "container removed"
+    fi
   fi
 
   cleanup_existing_runtime
-  rm -rf "$DATA_DIR" "$ENV_FILE" "$COMPOSE_FILE"
+  rm -rf "$DATA_DIR" "$ENV_FILE" "$COMPOSE_FILE" || return 1
   ok "old install files removed"
+}
+
+start_compose_service() {
+  local compose="$1"
+  $compose up -d --no-deps --force-recreate "$APP_NAME"
 }
 
 handle_existing_install() {
   local compose="$1"
   if ! existing_install_found; then
+    cleanup_stale_interfaces
     return 0
   fi
   printf '\n'
@@ -657,7 +640,7 @@ handle_existing_install() {
   choice="$(prompt "Choose action" "1")"
   case "$choice" in
     1) INSTALL_ACTION="reconfigure"; ok "continuing with existing data" ;;
-    2) full_reinstall "$compose"; INSTALL_ACTION="fresh" ;;
+    2) full_reinstall "$compose" || return 1; INSTALL_ACTION="fresh" ;;
     3) INSTALL_ACTION="upgrade" ;;
     4) exit 0 ;;
     *) warn "unknown choice"; handle_existing_install "$compose" ;;
@@ -2222,13 +2205,11 @@ main() (
     return 1
   fi
 
-  handle_existing_install "$compose"
+  handle_existing_install "$compose" || return 1
   if [[ "$INSTALL_ACTION" == "upgrade" ]]; then
     upgrade_locked "$compose"
     return
   fi
-  cleanup_stale_interfaces
-
   local existing_state=false
   if [[ -f "$(state_path)" ]]; then
     existing_state=true
@@ -2457,7 +2438,7 @@ main() (
 
   printf '\n'
   bold "Start Docker"
-  $compose up -d --force-recreate
+  start_compose_service "$compose"
 
   printf '\n'
   post_start_reconcile

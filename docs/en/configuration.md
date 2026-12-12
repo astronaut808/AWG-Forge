@@ -315,6 +315,8 @@ If WARP is not configured yet, awg-forge automatically registers Cloudflare WARP
 
 `Maintenance` -> `WARP` is for operations: checking status, manually registering or re-registering WARP, restarting `warp0`, deleting WARP config, or importing a config manually.
 
+Deleting a registered WARP config first unregisters the device with Cloudflare. If Cloudflare rejects the request or the network call fails, awg-forge keeps the local config so you can retry. API clients retrying after an error must use a new `Idempotency-Key` or omit it.
+
 Manual import is only a fallback when you already have a Cloudflare WARP WireGuard/AmneziaWG config from an external generator or WARP client tool. In that case, open `Manual WARP config import`, paste the full config, and click `Import WARP config`. Optional AmneziaWG parameters are checked before the active config is replaced. The same checks run during backup restore and before applying a stored WARP config.
 
 The WARP interface uses the bundled `amneziawg-go` userspace runtime. `Jmin` must be at most `Jmax`. Signatures in `I1` through `I5` accept `<b HEX>` (with an optional `0x` prefix), `<t>`, `<r N>`, `<rc N>`, `<rd N>`, `<d>`, `<ds>`, and `<dz N>`. The kernel-only `<c>` tag is rejected. Lengths must be non-negative, and each signature may generate up to 65,535 bytes. The UAPI line, including `i1=` (or `i2=` through `i5=`) and the trailing newline, may be at most 65,536 bytes. Outer whitespace and comments are removed from the CPS value before measuring and rendering it.

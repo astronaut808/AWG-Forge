@@ -130,6 +130,9 @@ func Restore(ctx context.Context, cfg config.Config, password, path string) erro
 	if err != nil {
 		return err
 	}
+	if err := validated.keepQuotaBlockedClientsDisabled(); err != nil {
+		return err
+	}
 	if preRestore, ok, err := preRestoreBackupFile(ctx, cfg, password); err != nil {
 		return err
 	} else if ok {
@@ -300,6 +303,36 @@ type validatedBackup struct {
 	Files    []restoreFile
 	Metadata Metadata
 	State    config.State
+}
+
+func (b *validatedBackup) keepQuotaBlockedClientsDisabled() error {
+	// Traffic limits live in SQLite, outside the archive. Keep these clients
+	// disabled when restoring their state without the corresponding limits.
+	changed := false
+	for i := range b.State.Tunnels {
+		clients := b.State.Tunnels[i].Clients
+		for j := range clients {
+			client := &clients[j]
+			if !client.Enabled && client.TrafficLimitBlock != "" && client.TrafficLimitBlock != config.TrafficLimitManuallyDisabled {
+				client.TrafficLimitBlock = config.TrafficLimitManuallyDisabled
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	data, err := json.MarshalIndent(b.State, "", "  ")
+	if err != nil {
+		return err
+	}
+	for i := range b.Files {
+		if b.Files[i].Path == "state.json" {
+			b.Files[i].Data = data
+			break
+		}
+	}
+	return nil
 }
 
 func loadAndValidate(password, archivePath string) (validatedBackup, error) {

@@ -88,7 +88,7 @@ If the working directory already contains `.env`, `data/`, or `docker-compose.ym
 reinstall-backup-YYYYMMDD-HHMMSS/
 ```
 
-It then stops the container, removes managed firewall rules, AWG runtime interfaces, `.env`, `data/`, and `docker-compose.yml`, and continues as a fresh install.
+It then removes only the `awg-forge` Compose service/container (leaving Compose sidecars and orphans intact), removes managed firewall rules, AWG runtime interfaces, `.env`, `data/`, and `docker-compose.yml`, and continues as a fresh install.
 
 Important: after a full reinstall, old client configs no longer match the server because state, keys, and tunnel parameters are recreated. Issue fresh `.conf` files to clients.
 
@@ -186,7 +186,7 @@ To uninstall while keeping local installation files, run:
 sudo ./uninstall.sh
 ```
 
-By default, the script removes only interfaces and firewall rules that can be matched to tunnels in `data/state.json`. If state is already missing, unknown `awg*` interfaces are preserved to avoid deleting an unrelated AmneziaWG tunnel.
+By default, the script removes only the `awg-forge` Compose service/container, plus interfaces and firewall rules that can be matched to tunnels in `data/state.json`; other Compose sidecars and orphans are preserved. WARP policy routes are cleaned only for persisted tunnels using a configured WARP entry, and its interface is removed only after its public key matches that entry. If state is already missing, unknown `awg*` interfaces are preserved to avoid deleting an unrelated AmneziaWG tunnel.
 
 `--yes` confirms the runtime cleanup without prompts and keeps `data/`, `.env`, and `docker-compose.yml`. Add `--purge` only when those local installation files must also be removed.
 

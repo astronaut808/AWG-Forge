@@ -31,8 +31,11 @@ func (s *Service) Init() (config.State, error) {
 }
 
 func (s *Service) InitWithOptions(options InitOptions) (config.State, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return config.State{}, err
+	}
+	defer unlock()
 	return s.initWithOptionsLocked(options)
 }
 

@@ -68,8 +68,11 @@ func SuggestedNextTunnelSpec(profileID string, state config.State) TunnelSuggest
 }
 
 func (s *Service) SuggestTunnel(profileID string) (TunnelSuggestion, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return TunnelSuggestion{}, err
+	}
+	defer unlock()
 	if profileID == "" {
 		profileID = s.cfg.ProtocolProfile
 	}
@@ -224,8 +227,11 @@ func (s *Service) CreateTunnelWithOptions(ctx context.Context, options TunnelCre
 }
 
 func (s *Service) warpRegistrationNeeded() (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockWarpState()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return false, err
@@ -233,9 +239,19 @@ func (s *Service) warpRegistrationNeeded() (bool, error) {
 	return !state.Warp.Configured(), nil
 }
 
+func (s *Service) lockTunnelEgressState(egressMode string) (func(), error) {
+	if egressMode == config.EgressWarp {
+		return s.lockWarpState()
+	}
+	return s.store.Lock()
+}
+
 func (s *Service) createTunnel(profileID, name, subnet string, port int, automaticPort bool, egressMode string) (config.Tunnel, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockTunnelEgressState(egressMode)
+	if err != nil {
+		return config.Tunnel{}, err
+	}
+	defer unlock()
 	if profileID == "" {
 		profileID = s.cfg.ProtocolProfile
 	}
@@ -245,6 +261,9 @@ func (s *Service) createTunnel(profileID, name, subnet string, port int, automat
 	state, err := s.initLocked()
 	if err != nil {
 		return config.Tunnel{}, err
+	}
+	if egressMode == config.EgressWarp && !state.Warp.Configured() {
+		return config.Tunnel{}, errors.New("WARP configuration is required for WARP egress")
 	}
 	suggestion := SuggestedNextTunnelSpec(profileID, state)
 	if name == "" {
@@ -353,27 +372,30 @@ func (s *Service) UpdateTunnelSettingsContext(ctx context.Context, tunnelID stri
 }
 
 func (s *Service) ensureWarpForTunnelSettings(ctx context.Context, tunnelID string, update TunnelSettingsUpdate) error {
-	s.mu.Lock()
+	unlock, err := s.lockTunnelEgressState(strings.TrimSpace(update.EgressMode))
+	if err != nil {
+		return err
+	}
 	state, err := s.initLocked()
 	if err != nil {
-		s.mu.Unlock()
+		unlock()
 		return err
 	}
 	idx, ok := tunnelIndexByID(state, tunnelID)
 	if !ok {
-		s.mu.Unlock()
+		unlock()
 		return errors.New("tunnel not found")
 	}
 	settings, err := resolveTunnelSettings(state, idx, update)
 	if err != nil {
-		s.mu.Unlock()
+		unlock()
 		return err
 	}
 	needsRegistration := settings.EgressMode == config.EgressWarp && !state.Warp.Configured()
 	if needsRegistration {
 		err = s.validateTunnelListenPortUpdate(state.Tunnels[idx], settings)
 	}
-	s.mu.Unlock()
+	unlock()
 	if err != nil {
 		return err
 	}
@@ -390,8 +412,11 @@ func (s *Service) ensureWarpForTunnelSettings(ctx context.Context, tunnelID stri
 }
 
 func (s *Service) updateTunnelSettings(tunnelID string, update TunnelSettingsUpdate) (config.Tunnel, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockTunnelEgressState(strings.TrimSpace(update.EgressMode))
+	if err != nil {
+		return config.Tunnel{}, err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return config.Tunnel{}, err
@@ -408,6 +433,9 @@ func (s *Service) updateTunnelSettings(tunnelID string, update TunnelSettingsUpd
 	settings, err := resolveTunnelSettings(state, idx, update)
 	if err != nil {
 		return config.Tunnel{}, err
+	}
+	if old.EgressMode != config.EgressWarp && settings.EgressMode == config.EgressWarp && !state.Warp.Configured() {
+		return config.Tunnel{}, errors.New("WARP configuration is required for WARP egress")
 	}
 	if err := s.validateTunnelListenPortUpdate(old, settings); err != nil {
 		return config.Tunnel{}, err
@@ -618,8 +646,14 @@ func (s *Service) DeleteTunnel(tunnelID string) error {
 }
 
 func (s *Service) DeleteTunnelWithConfirmation(tunnelID, confirmationName string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// An in-flight poll can record the first handshake and require confirmation.
+	s.runtimePoll.Lock()
+	defer s.runtimePoll.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return err

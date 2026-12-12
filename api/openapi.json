@@ -2,7 +2,7 @@
   "openapi": "3.1.1",
   "info": {
     "title": "AWG-Forge browser control API",
-    "version": "0.21.1",
+    "version": "0.21.4",
     "description": "Same-origin control API used by the bundled Web UI. This is not a public remote-management API. It uses the authenticated browser session, does not enable CORS, and the bundled UI supplies an Idempotency-Key for state-changing operations."
   },
   "servers": [{ "url": "/" }],
@@ -172,7 +172,12 @@
     },
     "/api/warp": {
       "get": { "operationId": "getWarp", "responses": { "200": { "description": "WARP configuration and runtime summary.", "content": { "application/json": { "schema": { "type": "object", "required": ["warp", "status"], "properties": { "warp": { "type": "object", "additionalProperties": true }, "status": { "type": "object", "additionalProperties": true } } } } } }, "default": { "$ref": "#/components/responses/APIError" } } },
-      "delete": { "operationId": "deleteWarp", "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }], "responses": { "200": { "$ref": "#/components/responses/OK" }, "default": { "$ref": "#/components/responses/APIError" } } }
+      "delete": {
+        "operationId": "deleteWarp",
+        "description": "Unregisters a registered device before clearing the local WARP configuration. If unregistering fails, the response has code warp_delete_failed and the local configuration is retained. Retry with a new Idempotency-Key or omit the key.",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "responses": { "200": { "$ref": "#/components/responses/OK" }, "400": { "$ref": "#/components/responses/APIError" }, "default": { "$ref": "#/components/responses/APIError" } }
+      }
     },
     "/api/warp/import": {
       "post": { "operationId": "importWarp", "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WarpImportRequest" } } } }, "responses": { "200": { "description": "WARP configuration imported.", "content": { "application/json": { "schema": { "type": "object", "required": ["warp"], "properties": { "warp": { "type": "object", "additionalProperties": true } } } } } }, "default": { "$ref": "#/components/responses/APIError" } } }

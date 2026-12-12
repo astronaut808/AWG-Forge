@@ -14,6 +14,7 @@ import (
 )
 
 const sessionTTL = 30 * time.Minute
+const maxLoginAddresses = 4096
 
 func (w *web) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
@@ -125,6 +126,17 @@ func (w *web) allowLogin(ip string) bool {
 	now := time.Now()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if !now.Before(w.loginSweepAt) {
+		for address, attempts := range w.limits {
+			if len(attempts) == 0 || now.Sub(attempts[len(attempts)-1]) >= time.Minute {
+				delete(w.limits, address)
+			}
+		}
+		w.loginSweepAt = now.Add(time.Second)
+	}
+	if _, known := w.limits[ip]; !known && len(w.limits) >= maxLoginAddresses {
+		return false
+	}
 	var recent []time.Time
 	for _, t := range w.limits[ip] {
 		if now.Sub(t) < time.Minute {

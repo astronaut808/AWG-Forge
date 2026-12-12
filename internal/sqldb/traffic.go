@@ -118,6 +118,22 @@ func ListExceededTrafficLimits(ctx context.Context, cfg config.Config, now time.
 	return db.ListExceededTrafficLimits(ctx, now)
 }
 
+func ExceededTrafficLimitForClient(ctx context.Context, cfg config.Config, clientID string) (ExceededTrafficLimit, bool, error) {
+	exceeded, err := ListExceededTrafficLimits(ctx, cfg, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrDisabled) {
+			return ExceededTrafficLimit{}, false, nil
+		}
+		return ExceededTrafficLimit{}, false, err
+	}
+	for i := range exceeded {
+		if exceeded[i].ClientID == clientID {
+			return exceeded[i], true, nil
+		}
+	}
+	return ExceededTrafficLimit{}, false, nil
+}
+
 func DeleteClientTrafficLimit(ctx context.Context, cfg config.Config, clientID string) error {
 	db, err := OpenExisting(ctx, cfg)
 	if err != nil {

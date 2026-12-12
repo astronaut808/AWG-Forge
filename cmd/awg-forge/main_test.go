@@ -13,7 +13,7 @@ import (
 	"github.com/astronaut808/awg-forge/internal/sqldb"
 )
 
-func TestRunClientEnableRejectsExceededTrafficLimit(t *testing.T) {
+func TestRunClientEnableWaitsForConcurrentQuotaUpdate(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Config{
 		ConfigDir:            dir,
@@ -49,15 +49,38 @@ func TestRunClientEnableRejectsExceededTrafficLimit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	limit := uint64(5000)
-	if err := sqldb.SetClientTrafficLimit(context.Background(), cfg, client.TunnelID, client.ID, &limit); err != nil {
-		t.Fatal(err)
-	}
 	if err := svc.SetClientEnabled(client.ID, false); err != nil {
 		t.Fatal(err)
 	}
 
-	err = runClient(cfg, svc, []string{"enable", client.ID})
+	result := make(chan error, 1)
+	func() {
+		unlock, err := svc.LockTrafficLimits()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			result <- runClient(cfg, app.New(cfg), []string{"enable", client.ID})
+		}()
+		<-started
+		select {
+		case err := <-result:
+			t.Fatalf("CLI enable returned before quota update finished: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		limit := uint64(5000)
+		if err := sqldb.SetClientTrafficLimit(context.Background(), cfg, client.TunnelID, client.ID, &limit); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	select {
+	case err = <-result:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CLI enable did not return after quota update finished")
+	}
 	if err == nil || !strings.Contains(err.Error(), "traffic limit exceeded") {
 		t.Fatalf("error = %v, want traffic limit exceeded", err)
 	}
@@ -70,7 +93,7 @@ func TestRunClientEnableRejectsExceededTrafficLimit(t *testing.T) {
 	}
 }
 
-func TestRunClientDisableKeepsClientEnabledWhenQuotaBlockCannotBeCleared(t *testing.T) {
+func TestRunClientDisablePersistsWhenLegacyQuotaBlockCannotBeCleared(t *testing.T) {
 	cfg := config.Config{
 		ConfigDir:            t.TempDir(),
 		TunnelName:           "awg0",
@@ -96,14 +119,14 @@ func TestRunClientDisableKeepsClientEnabledWhenQuotaBlockCannotBeCleared(t *test
 		t.Fatal(err)
 	}
 	err = runClient(cfg, svc, []string{"disable", client.ID})
-	if err == nil || !strings.Contains(err.Error(), "traffic limit marker unavailable") {
-		t.Fatalf("error = %v, want traffic limit marker failure", err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	state, err := svc.State()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.Tunnels[0].Clients[0].Enabled {
-		t.Fatal("client must remain enabled when its quota block cannot be cleared")
+	if client := state.Tunnels[0].Clients[0]; client.Enabled || client.TrafficLimitBlock != config.TrafficLimitManuallyDisabled {
+		t.Fatal("manual disable must persist even when SQLite is unavailable")
 	}
 }

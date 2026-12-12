@@ -144,7 +144,7 @@ func (c APIClient) Unregister(ctx context.Context, w config.Warp) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, baseURL+"/reg/"+deviceID, nil)
 	if err != nil {
-		return err
+		return errors.New("could not construct WARP unregister request")
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -152,17 +152,21 @@ func (c APIClient) Unregister(ctx context.Context, w config.Warp) error {
 
 	res, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("WARP unregister request failed: %w", err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("WARP unregister request failed: %w", ctx.Err())
+		}
+		// Transport errors carry the registration URL, which includes the device ID.
+		return errors.New("WARP unregister request failed")
 	}
 	defer func() {
 		_ = res.Body.Close()
 	}()
-	responseBody, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return err
+	// An earlier attempt may have revoked the device before the local save failed.
+	if res.StatusCode == http.StatusNotFound {
+		return nil
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return fmt.Errorf("WARP unregister failed: %s", apiErrorMessage(responseBody, res.Status))
+		return fmt.Errorf("WARP unregister failed: HTTP %d", res.StatusCode)
 	}
 	return nil
 }

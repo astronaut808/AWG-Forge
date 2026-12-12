@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,20 @@ import (
 	"github.com/astronaut808/awg-forge/internal/config"
 	"github.com/astronaut808/awg-forge/internal/webtls"
 )
+
+func TestLoginLimiterExpiresAddressesAndBoundsMemory(t *testing.T) {
+	now := time.Now()
+	w := &web{limits: map[string][]time.Time{"expired": {now.Add(-time.Hour)}}}
+	for i := 1; i < maxLoginAddresses; i++ {
+		w.limits[strconv.Itoa(i)] = []time.Time{now}
+	}
+	if !w.allowLogin("new") || len(w.limits) != maxLoginAddresses {
+		t.Fatal("an expired address should make room for a new address")
+	}
+	if _, ok := w.limits["expired"]; ok || w.allowLogin("over-capacity") || !w.allowLogin("new") {
+		t.Fatal("the limiter should discard expired addresses and cap new entries")
+	}
+}
 
 func TestLoginUsernameAuthentication(t *testing.T) {
 	newWeb := func(username string) *web {

@@ -31,12 +31,14 @@ type kdfParams struct {
 	KeySize   uint32 `json:"key_size"`
 }
 
+const backupNonceSize = 12
+
 func encrypt(plain []byte, password string, now time.Time) ([]byte, error) {
 	salt, err := randomBytes(16)
 	if err != nil {
 		return nil, err
 	}
-	nonce, err := randomBytes(12)
+	nonce, err := randomBytes(backupNonceSize)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +86,9 @@ func decrypt(data []byte, password string) ([]byte, error) {
 	nonce, err := base64.StdEncoding.DecodeString(env.Nonce)
 	if err != nil {
 		return nil, err
+	}
+	if len(nonce) != backupNonceSize {
+		return nil, errors.New("invalid backup nonce length")
 	}
 	ciphertext, err := base64.StdEncoding.DecodeString(env.Ciphertext)
 	if err != nil {

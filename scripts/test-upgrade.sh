@@ -873,7 +873,7 @@ assert_contains "$NEW_IMAGE" .fixture-image
 printf 'OK   upgrade rolls back a late exit and can retry after recovery\n'
 
 setup_case readiness-timeout
-runtime_result=timeout
+runtime_result='timeout'
 if upgrade_main; then
   printf 'FAIL unavailable HTTP service unexpectedly upgraded\n' >&2
   exit 1

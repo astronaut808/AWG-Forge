@@ -39,14 +39,15 @@ import (
 var staticFiles embed.FS
 
 type web struct {
-	cfg      config.Config
-	service  *app.Service
-	sessions []byte
-	shutdown context.Context
-	tls      webtls.Runtime
-	limits   map[string][]time.Time
-	idem     map[string]*idempotencyEntry
-	mu       sync.Mutex
+	cfg          config.Config
+	service      *app.Service
+	sessions     []byte
+	shutdown     context.Context
+	tls          webtls.Runtime
+	limits       map[string][]time.Time
+	loginSweepAt time.Time
+	idem         map[string]*idempotencyEntry
+	mu           sync.Mutex
 }
 
 const idempotencyTTL = 10 * time.Minute
@@ -102,7 +103,7 @@ func ServeContext(ctx context.Context, cfg config.Config, service *app.Service, 
 	}
 
 	go enforceExpiredClients(ctx, service)
-	go collectTrafficHistory(ctx, cfg, service)
+	go w.collectTrafficHistory(ctx)
 	relayChecksDone := make(chan struct{})
 	go func() {
 		defer close(relayChecksDone)
@@ -229,14 +230,14 @@ func enforceExpiredClients(ctx context.Context, service *app.Service) {
 	}
 }
 
-func collectTrafficHistory(ctx context.Context, cfg config.Config, service *app.Service) {
-	if cfg.DatabaseMode != sqldb.ModeSQLite || !cfg.ApplyConfig {
+func (w *web) collectTrafficHistory(ctx context.Context) {
+	if w.cfg.DatabaseMode != sqldb.ModeSQLite || !w.cfg.ApplyConfig {
 		return
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
-		collectTrafficHistoryOnce(cfg, service)
+		w.collectTrafficHistoryOnce()
 		select {
 		case <-ctx.Done():
 			return
@@ -245,9 +246,8 @@ func collectTrafficHistory(ctx context.Context, cfg config.Config, service *app.
 	}
 }
 
-func collectTrafficHistoryOnce(cfg config.Config, service *app.Service) {
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.DatabaseQueryTimeout)
-	defer cancel()
+func (w *web) collectTrafficHistoryOnce() {
+	cfg, service := w.cfg, w.service
 	state, err := service.State()
 	if err != nil {
 		return
@@ -272,68 +272,79 @@ func collectTrafficHistoryOnce(cfg config.Config, service *app.Service) {
 			})
 		}
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DatabaseQueryTimeout)
+	defer cancel()
 	if err := sqldb.RecordTrafficSamples(ctx, cfg, samples); err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, sqldb.ErrDisabled) {
 		logBackgroundWarning(service, "traffic_history.record_failed", "traffic history sample write failed", nil, err)
 		return
 	}
-	enforceTrafficLimits(ctx, cfg, service)
+	unlock, err := service.LockTrafficLimits()
+	if err != nil {
+		logBackgroundWarning(service, "traffic_limit.lock_failed", "traffic limit lock failed", nil, err)
+		return
+	}
+	defer unlock()
+	w.enforceTrafficLimitsLocked()
 }
 
-func enforceTrafficLimits(ctx context.Context, cfg config.Config, service *app.Service) {
+func (w *web) enforceTrafficLimitsLocked() {
+	cfg, service := w.cfg, w.service
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DatabaseQueryTimeout)
+	defer cancel()
 	exceeded, err := sqldb.ListExceededTrafficLimits(ctx, cfg, time.Now().UTC())
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqldb.ErrDisabled) {
-			return
+		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, sqldb.ErrDisabled) {
+			logBackgroundWarning(service, "traffic_limit.check_failed", "traffic limit check failed", nil, err)
 		}
-		logBackgroundWarning(service, "traffic_limit.check_failed", "traffic limit check failed", nil, err)
 		return
 	}
+	if err := importLegacyQuotaBlocks(ctx, cfg, service); err != nil {
+		logBackgroundWarning(service, "traffic_limit.migration_failed", "could not read previous quota blocks", nil, err)
+	}
+	exceededByClient := make(map[[2]string]bool, len(exceeded))
 	for _, item := range exceeded {
-		disabled, err := service.DisableClientForTrafficLimit(item.ClientID, item.TotalBytes, item.LimitBytes, string(item.Period))
-		if err != nil {
+		exceededByClient[[2]string{item.TunnelID, item.ClientID}] = true
+		if _, err := service.DisableClientForTrafficLimit(item.ClientID, item.TotalBytes, item.LimitBytes, string(item.Period)); err != nil {
 			logBackgroundWarning(service, "traffic_limit.enforce_failed", "traffic limit enforcement failed", map[string]any{
-				"tunnel_id":            item.TunnelID,
-				"client_id":            item.ClientID,
-				"traffic_total_bytes":  item.TotalBytes,
-				"traffic_limit_bytes":  item.LimitBytes,
+				"tunnel_id": item.TunnelID, "client_id": item.ClientID,
+				"traffic_total_bytes": item.TotalBytes, "traffic_limit_bytes": item.LimitBytes,
 				"traffic_limit_period": string(item.Period),
-			}, err)
-			continue
-		}
-		if !disabled {
-			continue
-		}
-		if err := sqldb.MarkClientTrafficLimitBlocked(ctx, cfg, item.TunnelID, item.ClientID, time.Now().UTC()); err != nil {
-			logBackgroundWarning(service, "traffic_limit.block_mark_failed", "traffic limit block marker write failed", map[string]any{
-				"tunnel_id": item.TunnelID,
-				"client_id": item.ClientID,
 			}, err)
 		}
 	}
 
-	blocks, err := sqldb.ListTrafficLimitBlocks(ctx, cfg)
+	state, err := service.State()
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, sqldb.ErrDisabled) {
-			logBackgroundWarning(service, "traffic_limit.release_check_failed", "traffic limit release check failed", nil, err)
-		}
+		logBackgroundWarning(service, "traffic_limit.release_check_failed", "traffic limit release check failed", nil, err)
 		return
 	}
-	exceededByClient := make(map[string]struct{}, len(exceeded))
-	for _, item := range exceeded {
-		exceededByClient[item.TunnelID+"\x00"+item.ClientID] = struct{}{}
+	for _, tunnel := range state.Tunnels {
+		for _, client := range tunnel.Clients {
+			period := client.TrafficLimitBlock
+			if client.Enabled || period == "" || period == config.TrafficLimitManuallyDisabled || exceededByClient[[2]string{tunnel.ID, client.ID}] {
+				continue
+			}
+			released, err := service.EnableClientForTrafficLimitRelease(client.ID, period)
+			if err != nil {
+				logBackgroundWarning(service, "traffic_limit.release_failed", "traffic limit client release failed", map[string]any{"tunnel_id": tunnel.ID, "client_id": client.ID}, err)
+			} else if released {
+				clearLegacyQuotaBlock(ctx, cfg, service, client.ID)
+			}
+		}
 	}
-	for _, block := range blocks {
-		if _, stillExceeded := exceededByClient[block.TunnelID+"\x00"+block.ClientID]; stillExceeded {
-			continue
-		}
-		_, err := service.EnableClientForTrafficLimitRelease(block.ClientID, string(block.Period))
-		if err != nil {
-			logBackgroundWarning(service, "traffic_limit.release_failed", "traffic limit client release failed", map[string]any{"tunnel_id": block.TunnelID, "client_id": block.ClientID}, err)
-			continue
-		}
-		if err := sqldb.ClearClientTrafficLimitBlock(ctx, cfg, block.ClientID); err != nil {
-			logBackgroundWarning(service, "traffic_limit.release_mark_clear_failed", "traffic limit release marker clear failed", map[string]any{"tunnel_id": block.TunnelID, "client_id": block.ClientID}, err)
-		}
+}
+
+func importLegacyQuotaBlocks(ctx context.Context, cfg config.Config, service *app.Service) error {
+	blocks, err := sqldb.ListTrafficLimitBlocks(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	return service.ImportLegacyQuotaBlocks(blocks)
+}
+
+func clearLegacyQuotaBlock(ctx context.Context, cfg config.Config, service *app.Service, clientID string) {
+	if err := sqldb.ClearClientTrafficLimitBlock(ctx, cfg, clientID); err != nil && !errors.Is(err, sqldb.ErrDisabled) && !errors.Is(err, sql.ErrNoRows) {
+		logBackgroundWarning(service, "traffic_limit.release_mark_clear_failed", "traffic limit release marker clear failed", map[string]any{"client_id": clientID}, err)
 	}
 }
 
@@ -590,22 +601,21 @@ func (w *web) warpAPI(rw http.ResponseWriter, r *http.Request) {
 			if err := readJSON(rw, r, &req); err != nil {
 				return http.StatusBadRequest, errorPayload("invalid json")
 			}
-			_, err := w.service.ImportWarpConfig(req.Config)
+			summary, err := w.service.ImportWarpConfig(req.Config)
 			if err != nil {
 				w.audit("warn", "warp.import.rejected", "WARP import request rejected", nil, err)
 				return mutationErrorStatus(err, http.StatusBadRequest), operationErrorPayload("warp_import_failed", "failed to import WARP configuration")
 			}
-			state, _ := w.service.State()
-			return http.StatusOK, map[string]any{"warp": w.service.WarpSummary(state)}
+			return http.StatusOK, map[string]any{"warp": summary}
 		})
 	case path == "/register" && r.Method == http.MethodPost && w.validOrigin(r):
 		w.withIdempotency(rw, r, "warp-register", func() (int, any) {
-			if _, err := w.service.RegisterWarp(r.Context()); err != nil {
+			summary, err := w.service.RegisterWarp(r.Context())
+			if err != nil {
 				w.audit("warn", "warp.register.rejected", "WARP registration request rejected", nil, err)
 				return mutationErrorStatus(err, http.StatusBadRequest), operationErrorPayload("warp_register_failed", "failed to register WARP")
 			}
-			state, _ := w.service.State()
-			return http.StatusOK, map[string]any{"warp": w.service.WarpSummary(state)}
+			return http.StatusOK, map[string]any{"warp": summary}
 		})
 	case path == "/restart" && r.Method == http.MethodPost && w.validOrigin(r):
 		w.withIdempotency(rw, r, "warp-restart", func() (int, any) {
@@ -1086,17 +1096,29 @@ func (w *web) updateClientTrafficLimitAPI(rw http.ResponseWriter, r *http.Reques
 		} else if req.LimitPeriod != "" {
 			return http.StatusBadRequest, errorPayload("traffic limit period requires a limit")
 		}
+		unlock, err := w.service.LockTrafficLimits()
+		if err != nil {
+			w.audit("warn", "client.traffic_limit.rejected", "traffic limit lock failed", map[string]any{"client_id": id}, err)
+			return http.StatusBadRequest, operationErrorPayload("traffic_limit_update_failed", "failed to update client traffic limit")
+		}
+		defer unlock()
 		tunnel, client, ok := w.findClientForAPI(id)
 		if !ok {
 			return http.StatusNotFound, errorPayload("client not found")
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), w.cfg.DatabaseQueryTimeout)
 		defer cancel()
+		if limitBytes == nil {
+			if err := importLegacyQuotaBlocks(ctx, w.cfg, w.service); err != nil && !errors.Is(err, sqldb.ErrDisabled) {
+				w.audit("warn", "client.traffic_limit.rejected", "previous traffic limit state unavailable", map[string]any{"client_id": id}, err)
+				return http.StatusBadRequest, operationErrorPayload("traffic_limit_update_failed", "failed to update client traffic limit")
+			}
+		}
 		if err := sqldb.SetClientTrafficLimitWithPeriod(ctx, w.cfg, tunnel.ID, client.ID, limitBytes, limitPeriod); err != nil {
 			w.audit("warn", "client.traffic_limit.rejected", "client traffic limit request rejected", map[string]any{"client_id": id}, err)
 			return mutationErrorStatus(err, http.StatusBadRequest), operationErrorPayload("traffic_limit_update_failed", "failed to update client traffic limit")
 		}
-		enforceTrafficLimits(ctx, w.cfg, w.service)
+		w.enforceTrafficLimitsLocked()
 		w.audit("info", "client.traffic_limit.updated", "client traffic limit updated", map[string]any{"client_id": id, "limit_set": limitBytes != nil, "traffic_limit_period": limitPeriod}, nil)
 		return http.StatusOK, map[string]any{"ok": true}
 	})
@@ -1112,18 +1134,16 @@ func (w *web) setClientEnabledAPI(rw http.ResponseWriter, r *http.Request, id st
 		action = "enable-client:"
 	}
 	w.withIdempotency(rw, r, action+id, func() (int, any) {
-		if !enabled {
-			ctx, cancel := context.WithTimeout(r.Context(), w.cfg.DatabaseQueryTimeout)
-			defer cancel()
-			if err := sqldb.ClearClientTrafficLimitBlock(ctx, w.cfg, id); err != nil && !errors.Is(err, sqldb.ErrDisabled) && !errors.Is(err, sql.ErrNoRows) {
-				w.audit("warn", "client.enabled_state.rejected", "client enabled state request rejected", map[string]any{"client_id": id, "enabled": false, "reason": "traffic limit marker clear failed"}, err)
-				return http.StatusServiceUnavailable, errorPayload("traffic limit marker unavailable; retry before disabling")
-			}
+		unlock, err := w.service.LockTrafficLimits()
+		if err != nil {
+			w.audit("warn", "client.enabled_state.rejected", "traffic limit lock failed", map[string]any{"client_id": id, "enabled": enabled}, err)
+			return http.StatusBadRequest, operationErrorPayload("client_state_update_failed", "failed to update client state")
 		}
+		defer unlock()
 		if enabled {
 			ctx, cancel := context.WithTimeout(r.Context(), w.cfg.DatabaseQueryTimeout)
 			defer cancel()
-			exceeded, found, err := trafficLimitExceededForClient(ctx, w.cfg, id)
+			exceeded, found, err := sqldb.ExceededTrafficLimitForClient(ctx, w.cfg, id)
 			if err != nil {
 				w.audit("warn", "client.enabled_state.rejected", "client enabled state request rejected", map[string]any{"client_id": id, "enabled": enabled, "reason": "traffic limit check failed"}, err)
 				return mutationErrorStatus(err, http.StatusBadRequest), operationErrorPayload("client_state_update_failed", "failed to update client state")
@@ -1144,32 +1164,14 @@ func (w *web) setClientEnabledAPI(rw http.ResponseWriter, r *http.Request, id st
 			w.audit("warn", "client.enabled_state.rejected", "client enabled state request rejected", map[string]any{"client_id": id, "enabled": enabled}, err)
 			return mutationErrorStatus(err, http.StatusNotFound), operationErrorPayload("client_state_update_failed", "failed to update client state")
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), w.cfg.DatabaseQueryTimeout)
+		defer cancel()
+		clearLegacyQuotaBlock(ctx, w.cfg, w.service, id)
 		if enabled {
-			ctx, cancel := context.WithTimeout(r.Context(), w.cfg.DatabaseQueryTimeout)
-			defer cancel()
-			if err := sqldb.ClearClientTrafficLimitBlock(ctx, w.cfg, id); err != nil && !errors.Is(err, sqldb.ErrDisabled) && !errors.Is(err, sql.ErrNoRows) {
-				w.audit("warn", "client.traffic_limit_release_marker.clear_failed", "client traffic limit release marker clear failed", map[string]any{"client_id": id, "enabled": true}, err)
-			}
-			enforceTrafficLimits(ctx, w.cfg, w.service)
+			w.enforceTrafficLimitsLocked()
 		}
 		return http.StatusOK, map[string]any{"ok": true}
 	})
-}
-
-func trafficLimitExceededForClient(ctx context.Context, cfg config.Config, clientID string) (sqldb.ExceededTrafficLimit, bool, error) {
-	exceeded, err := sqldb.ListExceededTrafficLimits(ctx, cfg, time.Now().UTC())
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqldb.ErrDisabled) {
-			return sqldb.ExceededTrafficLimit{}, false, nil
-		}
-		return sqldb.ExceededTrafficLimit{}, false, err
-	}
-	for i := range exceeded {
-		if exceeded[i].ClientID == clientID {
-			return exceeded[i], true, nil
-		}
-	}
-	return sqldb.ExceededTrafficLimit{}, false, nil
 }
 
 func (w *web) deleteClientAPI(rw http.ResponseWriter, r *http.Request, id string) {
