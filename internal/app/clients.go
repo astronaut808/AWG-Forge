@@ -42,8 +42,11 @@ func (s *Service) AddClientToTunnel(tunnelID, name string) (config.Client, error
 }
 
 func (s *Service) AddClientToTunnelWithOptions(tunnelID, name string, opts ClientCreateOptions) (config.Client, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return config.Client{}, err
+	}
+	defer unlock()
 	if opts.Persist != nil && opts.RollbackPersist == nil {
 		return config.Client{}, errors.New("client persistence requires a rollback")
 	}
@@ -118,8 +121,11 @@ func (s *Service) AddClientToTunnelWithOptions(tunnelID, name string, opts Clien
 }
 
 func (s *Service) RemoveClient(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return err
@@ -162,8 +168,11 @@ func (s *Service) RemoveClient(id string) error {
 }
 
 func (s *Service) SetClientEnabled(id string, enabled bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return s.setClientEnabledLocked(id, enabled, nil)
 }
 
@@ -174,8 +183,11 @@ type trafficLimitDisable struct {
 }
 
 func (s *Service) DisableClientForTrafficLimit(id string, totalBytes, limitBytes uint64, period string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	enabled, err := s.clientEnabledLocked(id)
 	if err != nil || !enabled {
 		return false, err
@@ -187,8 +199,11 @@ func (s *Service) DisableClientForTrafficLimit(id string, totalBytes, limitBytes
 }
 
 func (s *Service) EnableClientForTrafficLimitRelease(id, period string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return false, err
@@ -198,7 +213,7 @@ func (s *Service) EnableClientForTrafficLimitRelease(id, period string) (bool, e
 			if client.ID != id {
 				continue
 			}
-			if client.Enabled || config.ClientExpired(client, time.Now().UTC()) {
+			if client.Enabled || client.TrafficLimitBlock != period || config.ClientExpired(client, time.Now().UTC()) {
 				return false, nil
 			}
 			if err := s.setClientEnabledLocked(id, true, &trafficLimitDisable{Period: period}); err != nil {
@@ -237,16 +252,29 @@ func (s *Service) setClientEnabledLocked(id string, enabled bool, trafficLimit *
 	for ti := range state.Tunnels {
 		for ci := range state.Tunnels[ti].Clients {
 			if state.Tunnels[ti].Clients[ci].ID == id {
-				if state.Tunnels[ti].Clients[ci].Enabled == enabled {
+				client := &state.Tunnels[ti].Clients[ci]
+				block := ""
+				if !enabled {
+					block = config.TrafficLimitManuallyDisabled
+					if trafficLimit != nil {
+						block = trafficLimit.Period
+					}
+				}
+				changed := client.Enabled != enabled
+				if !changed && client.TrafficLimitBlock == block {
 					return nil
 				}
 				now := time.Now().UTC()
-				state.Tunnels[ti].Clients[ci].Enabled = enabled
-				state.Tunnels[ti].Clients[ci].UpdatedAt = now
+				client.Enabled = enabled
+				client.TrafficLimitBlock = block
+				client.UpdatedAt = now
 				state.Tunnels[ti].UpdatedAt = now
 				state.UpdatedAt = now
 				if err := s.store.Save(state); err != nil {
 					return err
+				}
+				if !changed {
+					return nil
 				}
 				if err := s.renderTunnelLocked(state.Tunnels[ti].ID, true); err != nil {
 					if rollbackErr := s.rollbackRuntimeState(previousState, state.Tunnels[ti].ID); rollbackErr != nil {
@@ -287,8 +315,11 @@ func (s *Service) UpdateClientSettings(id, name, notes string) (config.Client, e
 }
 
 func (s *Service) UpdateClientSettingsWithOptions(id string, update ClientSettingsUpdate) (config.Client, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return config.Client{}, err
+	}
+	defer unlock()
 	name := update.Name
 	name = strings.TrimSpace(name)
 	if !clientNameRE.MatchString(name) {
@@ -427,8 +458,11 @@ func (s *Service) ClientImportKey(id string) (string, config.Client, error) {
 }
 
 func (s *Service) EnforceExpiredClients() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return err
@@ -456,8 +490,11 @@ func (s *Service) EnforceExpiredClients() error {
 }
 
 func (s *Service) markClientConfigDelivered(id string, tunnelRevision int, endpointRevision uint64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return err

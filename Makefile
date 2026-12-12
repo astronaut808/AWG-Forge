@@ -65,7 +65,7 @@ ui-test:
 
 api-contract:
 	$(NPM) run api:contract
-	go test ./internal/server -run '^Test(API(ErrorResponseContract|ContractRegenerateProtocolRejectsMalformedJSON|ContractRelayLifecycle)|Idempotency|OpenAPIContract)'
+	go test ./internal/server -run '^Test(API(ErrorResponseContract|ContractRegenerateProtocolRejectsMalformedJSON|ContractRelayLifecycle|ContractWarp)|Idempotency|OpenAPIContract)'
 
 ci: mod-check ui-check ui-test api-contract test test-shell vet build lint-go lint-js quality
 

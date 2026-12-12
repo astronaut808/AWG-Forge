@@ -172,72 +172,11 @@ func runClient(cfg config.Config, svc *app.Service, args []string) error {
 			return errors.New("usage: awg-forge client remove <id>")
 		}
 		return svc.RemoveClient(args[1])
-	case "enable":
+	case "enable", "disable":
 		if len(args) != 2 {
-			return errors.New("usage: awg-forge client enable <id>")
+			return fmt.Errorf("usage: awg-forge client %s <id>", args[0])
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cfg.DatabaseQueryTimeout)
-		defer cancel()
-		exceeded, found, err := cliTrafficLimitExceededForClient(ctx, cfg, args[1])
-		if err != nil {
-			svc.Audit().Log(context.Background(), audit.Event{
-				Level:   "warn",
-				Event:   "client.enabled_state.rejected",
-				Message: "client enabled state request rejected",
-				Fields:  map[string]any{"client_id": args[1], "enabled": true, "reason": "traffic limit check failed"},
-				Error:   audit.Error(err),
-			})
-			return err
-		}
-		if found {
-			svc.Audit().Log(context.Background(), audit.Event{
-				Level:   "warn",
-				Event:   "client.enabled_state.rejected",
-				Message: "client enabled state request rejected",
-				Fields: map[string]any{
-					"client_id":            args[1],
-					"enabled":              true,
-					"reason":               "traffic limit exceeded",
-					"traffic_total_bytes":  exceeded.TotalBytes,
-					"traffic_limit_bytes":  exceeded.LimitBytes,
-					"traffic_limit_period": string(exceeded.Period),
-				},
-			})
-			return errors.New("traffic limit exceeded; increase or clear the limit before enabling")
-		}
-		if err := svc.SetClientEnabled(args[1], true); err != nil {
-			return err
-		}
-		if err := sqldb.ClearClientTrafficLimitBlock(ctx, cfg, args[1]); err != nil && !errors.Is(err, sqldb.ErrDisabled) && !errors.Is(err, sql.ErrNoRows) {
-			svc.Audit().Log(context.Background(), audit.Event{
-				Level:   "warn",
-				Event:   "client.traffic_limit_release_marker.clear_failed",
-				Message: "client traffic limit release marker clear failed",
-				Fields:  map[string]any{"client_id": args[1], "enabled": true},
-				Error:   audit.Error(err),
-			})
-		}
-		return nil
-	case "disable":
-		if len(args) != 2 {
-			return errors.New("usage: awg-forge client disable <id>")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), cfg.DatabaseQueryTimeout)
-		defer cancel()
-		if err := sqldb.ClearClientTrafficLimitBlock(ctx, cfg, args[1]); err != nil && !errors.Is(err, sqldb.ErrDisabled) && !errors.Is(err, sql.ErrNoRows) {
-			svc.Audit().Log(context.Background(), audit.Event{
-				Level:   "warn",
-				Event:   "client.enabled_state.rejected",
-				Message: "client enabled state request rejected",
-				Fields:  map[string]any{"client_id": args[1], "enabled": false},
-				Error:   audit.Error(err),
-			})
-			return fmt.Errorf("traffic limit marker unavailable; retry before disabling: %w", err)
-		}
-		if err := svc.SetClientEnabled(args[1], false); err != nil {
-			return err
-		}
-		return nil
+		return runClientEnabled(cfg, svc, args[1], args[0] == "enable")
 	case "config":
 		if len(args) != 2 {
 			return errors.New("usage: awg-forge client config <id>")
@@ -253,20 +192,58 @@ func runClient(cfg config.Config, svc *app.Service, args []string) error {
 	}
 }
 
-func cliTrafficLimitExceededForClient(ctx context.Context, cfg config.Config, clientID string) (sqldb.ExceededTrafficLimit, bool, error) {
-	exceeded, err := sqldb.ListExceededTrafficLimits(ctx, cfg, time.Now().UTC())
+func runClientEnabled(cfg config.Config, svc *app.Service, id string, enabled bool) error {
+	unlock, err := svc.LockTrafficLimits()
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, sqldb.ErrDisabled) {
-			return sqldb.ExceededTrafficLimit{}, false, nil
-		}
-		return sqldb.ExceededTrafficLimit{}, false, err
+		return err
 	}
-	for i := range exceeded {
-		if exceeded[i].ClientID == clientID {
-			return exceeded[i], true, nil
+	defer unlock()
+	if enabled {
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.DatabaseQueryTimeout)
+		defer cancel()
+		exceeded, found, err := sqldb.ExceededTrafficLimitForClient(ctx, cfg, id)
+		if err != nil {
+			svc.Audit().Log(context.Background(), audit.Event{
+				Level:   "warn",
+				Event:   "client.enabled_state.rejected",
+				Message: "client enabled state request rejected",
+				Fields:  map[string]any{"client_id": id, "enabled": true, "reason": "traffic limit check failed"},
+				Error:   audit.Error(err),
+			})
+			return err
+		}
+		if found {
+			svc.Audit().Log(context.Background(), audit.Event{
+				Level:   "warn",
+				Event:   "client.enabled_state.rejected",
+				Message: "client enabled state request rejected",
+				Fields: map[string]any{
+					"client_id":            id,
+					"enabled":              true,
+					"reason":               "traffic limit exceeded",
+					"traffic_total_bytes":  exceeded.TotalBytes,
+					"traffic_limit_bytes":  exceeded.LimitBytes,
+					"traffic_limit_period": string(exceeded.Period),
+				},
+			})
+			return errors.New("traffic limit exceeded; increase or clear the limit before enabling")
 		}
 	}
-	return sqldb.ExceededTrafficLimit{}, false, nil
+	if err := svc.SetClientEnabled(id, enabled); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DatabaseQueryTimeout)
+	defer cancel()
+	if err := sqldb.ClearClientTrafficLimitBlock(ctx, cfg, id); err != nil && !errors.Is(err, sqldb.ErrDisabled) && !errors.Is(err, sql.ErrNoRows) {
+		svc.Audit().Log(context.Background(), audit.Event{
+			Level:   "warn",
+			Event:   "client.traffic_limit_release_marker.clear_failed",
+			Message: "client traffic limit release marker clear failed",
+			Fields:  map[string]any{"client_id": id, "enabled": enabled},
+			Error:   audit.Error(err),
+		})
+	}
+	return nil
 }
 
 func usage() error {

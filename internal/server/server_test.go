@@ -1196,6 +1196,7 @@ func TestTrafficLimitAutoReleasesQuotaBlockedClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := app.New(cfg)
+	w := &web{cfg: cfg, service: svc, idem: map[string]*idempotencyEntry{}}
 	client, err := svc.AddClient("phone")
 	if err != nil {
 		t.Fatal(err)
@@ -1211,27 +1212,29 @@ func TestTrafficLimitAutoReleasesQuotaBlockedClient(t *testing.T) {
 	if err := sqldb.SetClientTrafficLimitWithPeriod(context.Background(), cfg, client.TunnelID, client.ID, &limit, sqldb.TrafficLimitPeriodRolling30Days); err != nil {
 		t.Fatal(err)
 	}
-	enforceTrafficLimits(context.Background(), cfg, svc)
+	w.enforceTrafficLimitsLocked()
 	state, err := svc.State()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Tunnels[0].Clients[0].Enabled {
-		t.Fatal("quota-exceeded client should be disabled")
+	if client := state.Tunnels[0].Clients[0]; client.Enabled || client.TrafficLimitBlock != string(sqldb.TrafficLimitPeriodRolling30Days) {
+		t.Fatal("quota-exceeded client should be disabled with a persisted quota reason")
 	}
 	blocks, err := sqldb.ListTrafficLimitBlocks(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(blocks) != 1 || blocks[0].ClientID != client.ID {
-		t.Fatalf("blocks = %#v, want client block", blocks)
+	if len(blocks) != 0 {
+		t.Fatalf("blocks = %#v, want no SQLite marker to be needed for release", blocks)
 	}
 
+	svc = app.New(cfg)
+	w.service = svc
 	limit = 7000
 	if err := sqldb.SetClientTrafficLimitWithPeriod(context.Background(), cfg, client.TunnelID, client.ID, &limit, sqldb.TrafficLimitPeriodRolling30Days); err != nil {
 		t.Fatal(err)
 	}
-	enforceTrafficLimits(context.Background(), cfg, svc)
+	w.enforceTrafficLimitsLocked()
 	state, err = svc.State()
 	if err != nil {
 		t.Fatal(err)
@@ -1251,8 +1254,7 @@ func TestTrafficLimitAutoReleasesQuotaBlockedClient(t *testing.T) {
 	if err := sqldb.SetClientTrafficLimitWithPeriod(context.Background(), cfg, client.TunnelID, client.ID, &limit, sqldb.TrafficLimitPeriodRolling30Days); err != nil {
 		t.Fatal(err)
 	}
-	enforceTrafficLimits(context.Background(), cfg, svc)
-	w := &web{cfg: cfg, service: svc, idem: map[string]*idempotencyEntry{}}
+	w.enforceTrafficLimitsLocked()
 	r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/clients/"+client.ID+"/disable", nil)
 	r.Header.Set("Idempotency-Key", "manual-disable-after-quota")
 	r.Header.Set("Origin", "http://127.0.0.1")
@@ -1265,7 +1267,7 @@ func TestTrafficLimitAutoReleasesQuotaBlockedClient(t *testing.T) {
 	if err := sqldb.SetClientTrafficLimitWithPeriod(context.Background(), cfg, client.TunnelID, client.ID, &limit, sqldb.TrafficLimitPeriodRolling30Days); err != nil {
 		t.Fatal(err)
 	}
-	enforceTrafficLimits(context.Background(), cfg, svc)
+	w.enforceTrafficLimitsLocked()
 	state, err = svc.State()
 	if err != nil {
 		t.Fatal(err)
@@ -1275,7 +1277,7 @@ func TestTrafficLimitAutoReleasesQuotaBlockedClient(t *testing.T) {
 	}
 }
 
-func TestManualDisableKeepsClientEnabledWhenQuotaBlockCannotBeCleared(t *testing.T) {
+func TestManualDisablePersistsWhenLegacyQuotaBlockCannotBeCleared(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Config{
 		ConfigDir:            dir,
@@ -1318,15 +1320,63 @@ func TestManualDisableKeepsClientEnabledWhenQuotaBlockCannotBeCleared(t *testing
 	r.Header.Set("Origin", "http://127.0.0.1")
 	rr := httptest.NewRecorder()
 	w.clientAPI(rr, r)
-	if rr.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d body = %s, want %d", rr.Code, rr.Body.String(), http.StatusServiceUnavailable)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s, want %d", rr.Code, rr.Body.String(), http.StatusOK)
 	}
+	w.cfg = cfg
+	w.enforceTrafficLimitsLocked()
 	state, err := svc.State()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if client := state.Tunnels[0].Clients[0]; client.Enabled || client.TrafficLimitBlock != config.TrafficLimitManuallyDisabled {
+		t.Fatal("a stale SQLite marker must not re-enable a manually disabled client")
+	}
+}
+
+func TestTrafficLimitClearAPIReleasesLegacyBlockedClient(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{ConfigDir: dir, ServerHost: "vpn.example.com", ExternalInterface: "eth0",
+		DatabaseMode: sqldb.ModeSQLite, DatabasePath: filepath.Join(dir, "state.db"), DatabaseBusyTimeout: time.Second,
+		DatabaseQueryTimeout: time.Second, DatabaseMaxOpenConns: 1, DatabaseMaxIdleConns: 1}
+	if _, err := sqldb.Migrate(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	service := app.New(cfg)
+	client, err := service.AddClient("legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := storage.New(cfg.ConfigDir)
+	state, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Tunnels[0].Clients[0].Enabled = false
+	if err := store.Save(state); err != nil {
+		t.Fatal(err)
+	}
+	limit := uint64(1000)
+	if err := sqldb.SetClientTrafficLimit(t.Context(), cfg, client.TunnelID, client.ID, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqldb.MarkClientTrafficLimitBlocked(t.Context(), cfg, client.TunnelID, client.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	w := &web{cfg: cfg, service: service, idem: map[string]*idempotencyEntry{}}
+	r := httptest.NewRequest(http.MethodPatch, "http://127.0.0.1/api/clients/"+client.ID+"/traffic-limit", strings.NewReader(`{"limit_bytes":null}`))
+	r.Header.Set("Origin", "http://127.0.0.1")
+	rr := httptest.NewRecorder()
+	w.clientAPI(rr, r)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("clear quota status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	state, err = service.State()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !state.Tunnels[0].Clients[0].Enabled {
-		t.Fatal("client must remain enabled when its quota block cannot be cleared")
+		t.Fatal("clearing a legacy quota should re-enable the client it disabled")
 	}
 }
 

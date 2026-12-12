@@ -24,6 +24,26 @@ import (
 
 const testPassword = "correct horse battery staple"
 
+func TestVerifyRejectsInvalidNonce(t *testing.T) {
+	valid, err := encrypt(nil, testPassword, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope encryptedArchive
+	if err := json.Unmarshal(valid, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	envelope.Nonce = ""
+	damaged, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Verify(t.Context(), config.Config{}, testPassword, writeTempArchive(t, damaged))
+	if err == nil || !strings.Contains(err.Error(), "nonce length") {
+		t.Fatalf("verify returned %v, want malformed nonce error", err)
+	}
+}
+
 func TestValidateStateSanityRejectsInvalidServerNames(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -81,6 +101,35 @@ func TestBackupRestoreRoundTripEncrypted(t *testing.T) {
 	}
 	assertMode(t, restoreCfg.ConfigDir, 0700)
 	assertMode(t, filepath.Join(restoreCfg.ConfigDir, "state.json"), 0600)
+}
+
+func TestRestoreKeepsQuotaBlockedClientDisabled(t *testing.T) {
+	cfg := testConfig(t)
+	svc := app.New(cfg)
+	client, err := svc.AddClient("quota-blocked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked, err := svc.DisableClientForTrafficLimit(client.ID, 10, 10, "lifetime"); err != nil || !blocked {
+		t.Fatalf("disable for quota = %t, %v", blocked, err)
+	}
+	archive, err := Create(context.Background(), cfg, svc, testPassword, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreCfg := cfg
+	restoreCfg.ConfigDir = t.TempDir()
+	if err := Restore(context.Background(), restoreCfg, testPassword, writeTempArchive(t, archive.Data)); err != nil {
+		t.Fatal(err)
+	}
+	state, err := app.New(restoreCfg).State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := state.Tunnels[0].Clients[0]
+	if restored.ID != client.ID || restored.Enabled || restored.TrafficLimitBlock != config.TrafficLimitManuallyDisabled {
+		t.Fatalf("restored enabled = %t, block = %q", restored.Enabled, restored.TrafficLimitBlock)
+	}
 }
 
 func TestBackupIncludesTLSSettings(t *testing.T) {

@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.21.4 - 2026-12-12
+
+### Fixed
+
+- Serialize configuration writes and rollbacks across the CLI and Web UI. Keep WARP deregistration and runtime status probes outside the configuration lock so they can run alongside unrelated changes.
+- Keep handshake history when a tunnel is renamed or a client is disabled during a runtime poll. Wait for in-flight polls before checking whether tunnel deletion requires confirmation, and time out stalled `awg show` calls.
+- Keep the local WARP configuration if Cloudflare deregistration fails so the operation can be retried. API clients can retry with a new idempotency key or omit it.
+- Persist quota blocks across restarts and release them when usage drops below the limit or the limit is removed. Manual disables work while SQLite is unavailable. Restoring an encrypted backup keeps quota-blocked clients disabled.
+- Preserve unrelated Compose services and host resources during reinstall and uninstall. Abort before deleting local data if the managed service cannot be removed.
+- Keep TCP and UDP port checks accurate when the socket listing is large.
+
+### Security
+
+- Limit the memory used by per-address login throttling and expire idle entries.
+- Reject encrypted backups with invalid AES-GCM nonce lengths.
+- Update to Go 1.27.5, `golang.org/x/crypto` v0.60.0, and `golang.org/x/net` v0.64.0 for AWG-Forge and the bundled AmneziaWG runtime. Apply Debian security updates for glibc and zlib in the runtime image.
+
 ## v0.21.3 - 2026-12-05
 
 ### Security

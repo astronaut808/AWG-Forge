@@ -223,6 +223,22 @@ state_warp_interface() {
   ' "$file"
 }
 
+state_warp_private_key() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  awk -F'"' '
+    /"warp":/ { in_warp=1; next }
+    in_warp && /"tunnels":/ { exit }
+    in_warp && /"private_key":/ {
+      key=$4
+      sub(/#.*/, "", key)
+      gsub(/[[:space:]]/, "", key)
+      if (key != "") print key
+      exit
+    }
+  ' "$file"
+}
+
 state_interfaces() {
   local file="$1"
   [[ -f "$file" ]] || return 0
@@ -272,17 +288,31 @@ iptables_delete_all() {
   done
 }
 
-cleanup_warp_policy() {
+remove_warp_policy_entry() {
   have ip || return 0
-  # Keep in sync with internal/warp. Legacy entries in table 200 have no owner tag.
-  local table=51821 protocol=242
   if $DRY_RUN; then
-    run ip -4 rule flush table "$table" protocol "$protocol"
-    run ip -4 route flush table "$table" proto "$protocol"
+    run ip -4 "$@"
   else
-    ip -4 rule flush table "$table" protocol "$protocol" >/dev/null 2>&1 || true
-    ip -4 route flush table "$table" proto "$protocol" >/dev/null 2>&1 || true
+    ip -4 "$@" >/dev/null 2>&1 || true
   fi
+}
+
+cleanup_warp_tunnel_policy() {
+  local iface="$1" subnet="$2"
+  [[ -n "$iface" && "$subnet" =~ ^[0-9.]+/[0-9]+$ ]] || return 0
+  # Match the entries emitted by internal/warp for this persisted tunnel.
+  remove_warp_policy_entry rule del from "$subnet" lookup 51821 protocol 242
+  remove_warp_policy_entry route del "$subnet" dev "$iface" table 51821 proto 242
+}
+
+owned_warp_interface() {
+  local iface="$1" state="$2" expected actual
+  [[ "$iface" =~ ^[A-Za-z][A-Za-z0-9_.-]*$ ]] || return 1
+  have ip && have awg || return 1
+  ip link show "$iface" >/dev/null 2>&1 || return 1
+  expected="$(state_warp_private_key "$state" | awg pubkey 2>/dev/null)" || return 1
+  actual="$(awg show "$iface" public-key 2>/dev/null)" || return 1
+  [[ -n "$expected" && "$actual" == "$expected" ]]
 }
 
 cleanup_tunnel_rules() {
@@ -386,13 +416,21 @@ main() (
   state="$(state_path)"
 
   if [[ -n "$compose" && -f "$COMPOSE_FILE" ]]; then
-    run_compose "$compose" down --remove-orphans || true
-    ok "docker compose stopped"
+    if ! run_compose "$compose" rm --stop --force "$APP_NAME"; then
+      fail "could not stop and remove awg-forge; uninstall cancelled"
+      return 1
+    fi
+    ok "awg-forge container removed if it existed"
   elif have docker; then
     if $DRY_RUN; then
       run docker rm -f "$APP_NAME"
     else
-      docker rm -f "$APP_NAME" >/dev/null 2>&1 || true
+      local containers
+      if ! containers="$(docker ps -a --format '{{.Names}}')" ||
+         { grep -Fxq "$APP_NAME" <<<"$containers" && ! docker rm -f "$APP_NAME"; }; then
+        fail "could not stop and remove awg-forge; uninstall cancelled"
+        return 1
+      fi
     fi
     ok "container removed if it existed"
   fi
@@ -403,21 +441,27 @@ main() (
   external_interface="${external_interface:-eth0}"
 
   if [[ -f "$state" ]]; then
-    local warp_interface=""
+    local warp_interface="" warp_configured=false
+    if state_warp_private_key "$state" | grep . >/dev/null; then
+      warp_configured=true
+    fi
     while IFS='|' read -r tunnel_id iface port subnet egress _enabled; do
       [[ -n "$iface" ]] || continue
       warn "cleaning tunnel $iface"
       cleanup_tunnel_rules "$tunnel_id" "$iface" "$port" "$subnet" "$external_interface"
-      if [[ "$egress" == "warp" ]]; then
+      if [[ "$egress" == "warp" && "$iface" != -* ]] && $warp_configured; then
         warp_interface="${warp_interface:-$(state_warp_interface "$state")}"
         warp_interface="${warp_interface:-warp0}"
+        cleanup_warp_tunnel_policy "$iface" "$subnet"
       fi
       cleanup_interface "$iface"
     done < <(state_tunnels "$state")
-    if [[ -n "$warp_interface" ]]; then
+    if [[ -n "$warp_interface" ]] && owned_warp_interface "$warp_interface" "$state"; then
+      remove_warp_policy_entry route del default dev "$warp_interface" table 51821 proto 242
       cleanup_interface "$warp_interface" false
+    elif [[ -n "$warp_interface" ]]; then
+      warn "leaving WARP interface $warp_interface: ownership could not be verified"
     fi
-    cleanup_warp_policy
     if $REMOVE_ORPHANS; then
       cleanup_orphan_interfaces "$state"
     fi

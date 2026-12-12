@@ -26,7 +26,7 @@ func TestServerNameMetadataPreservesStandaloneConfiguration(t *testing.T) {
 		}
 	}
 	preventApply()
-	renderedPath := filepath.Join(service.store.TunnelDir(before.Tunnels[0].InterfaceName), "server.conf")
+	renderedPath := filepath.Join(filepath.Dir(service.store.StatePath()), "tunnels", before.Tunnels[0].InterfaceName, "server.conf")
 	rendered, err := os.ReadFile(renderedPath)
 	if err != nil {
 		t.Fatal(err)

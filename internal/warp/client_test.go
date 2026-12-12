@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/astronaut808/awg-forge/internal/config"
@@ -112,8 +113,26 @@ func TestAPIClientUnregisterErrorMessage(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if got := err.Error(); got != "WARP unregister failed: invalid token" {
+	if got := err.Error(); got != "WARP unregister failed: HTTP 403" {
 		t.Fatalf("error = %q", got)
+	}
+}
+
+func TestAPIClientUnregisterAlreadyAbsent(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	client := APIClient{BaseURL: server.URL, HTTPClient: server.Client()}
+	if err := client.Unregister(context.Background(), registeredWarpForTest()); err != nil {
+		t.Fatalf("unregister absent device: %v", err)
+	}
+}
+
+func TestAPIClientUnregisterInvalidURLDoesNotExposeDeviceID(t *testing.T) {
+	registration := registeredWarpForTest()
+	registration.DeviceID = "invalid%url-device-id"
+	err := (APIClient{}).Unregister(context.Background(), registration)
+	if err == nil || strings.Contains(err.Error(), registration.DeviceID) {
+		t.Fatal("invalid unregister request must fail without exposing the device ID")
 	}
 }
 

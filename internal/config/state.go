@@ -97,6 +97,7 @@ type Client struct {
 	Name                      string    `json:"name"`
 	Notes                     string    `json:"notes,omitempty"`
 	Enabled                   bool      `json:"enabled"`
+	TrafficLimitBlock         string    `json:"traffic_limit_block,omitempty"`
 	IPv4Address               string    `json:"ipv4_address"`
 	PrivateKey                string    `json:"private_key"`
 	PublicKey                 string    `json:"public_key"`
@@ -111,6 +112,8 @@ type Client struct {
 	CreatedAt                 time.Time `json:"created_at"`
 	UpdatedAt                 time.Time `json:"updated_at"`
 }
+
+const TrafficLimitManuallyDisabled = "manual"
 
 func ClientExpired(client Client, now time.Time) bool {
 	return !client.ExpiresAt.IsZero() && !client.ExpiresAt.After(now)
