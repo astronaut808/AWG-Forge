@@ -73,8 +73,11 @@ func (s *Service) SaveRelay(tunnelID, relayID string, relay config.Relay) (confi
 }
 
 func (s *Service) SaveRelayIfCurrent(tunnelID, relayID string, relay config.Relay, expected *config.Relay) (config.Relay, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return config.Relay{}, err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return config.Relay{}, err
@@ -132,8 +135,11 @@ func (s *Service) SaveRelayIfCurrent(tunnelID, relayID string, relay config.Rela
 }
 
 func (s *Service) RemoveRelay(tunnelID, relayID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return err

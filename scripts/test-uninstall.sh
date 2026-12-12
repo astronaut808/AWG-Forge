@@ -81,6 +81,8 @@ for command in docker docker-compose ip iptables; do
   printf '#!/usr/bin/env bash\nexit 1\n' > "bin/$command"
   chmod +x "bin/$command"
 done
+printf '#!/usr/bin/env bash\n[[ "$*" == "compose version" ]]\n' > bin/docker
+printf 'services:\n  awg-forge: {}\n  sidecar: {}\n' > docker-compose.yml
 
 pipe_output="$(PATH="$test_dir/bin:$PATH" AWG_FORGE_HOME="$test_dir" bash -s -- --dry-run --yes < "$repo_root/uninstall.sh")"
 assert_contains "$pipe_output" "uninstall completed" "piped uninstall dry run"
@@ -88,6 +90,39 @@ assert_contains "$pipe_output" "cleaning tunnel awg0" "piped uninstall first tun
 assert_contains "$pipe_output" "cleaning tunnel awg20" "piped uninstall second tunnel"
 assert_contains "$pipe_output" "kept local data and .env" "piped uninstall keeps data by default"
 assert_not_contains "$pipe_output" "DRY rm -rf" "piped uninstall does not purge without --purge"
+assert_contains "$pipe_output" "DRY docker compose rm --stop --force awg-forge" "the actual uninstall selects the AWG-Forge service"
+assert_not_contains "$pipe_output" "down --remove-orphans" "uninstall preserves other services"
+assert_contains "$pipe_output" "rule del from 10.8.0.0/24 lookup 51821 protocol 242" "WARP rule matched to persisted subnet"
+assert_not_contains "$pipe_output" "10.20.0.0/24 lookup 51821" "WAN subnet has no WARP cleanup"
+assert_not_contains "$pipe_output" "route del default dev warp0" "unverified WARP interface is left alone"
+
+printf '#!/usr/bin/env bash\nexit 0\n' > bin/flock
+chmod +x bin/flock
+if failed_output="$(PATH="$test_dir/bin:$PATH" AWG_FORGE_HOME="$test_dir" bash -s -- --purge --yes 2>&1 < "$repo_root/uninstall.sh")"; then
+  printf 'FAIL   uninstall succeeded despite a Compose removal failure\n' >&2
+  exit 1
+fi
+assert_contains "$failed_output" "uninstall cancelled" "Compose removal failure is reported"
+[[ -f data/state.json && -f docker-compose.yml && -f .env ]]
+
+mkdir -p no-warp/data
+cat > no-warp/data/state.json <<'EOF'
+{
+  "external_interface": "ens3",
+  "tunnels": [
+    {
+      "id": "0123456789abcdef",
+      "interface_name": "awg0",
+      "enabled": true,
+      "listen_port": 51820,
+      "ipv4_subnet": "10.8.0.0/24"
+    }
+  ]
+}
+EOF
+no_warp_output="$(PATH="$test_dir/bin:$PATH" AWG_FORGE_HOME="$test_dir/no-warp" bash -s -- --dry-run --yes < "$repo_root/uninstall.sh")"
+assert_not_contains "$no_warp_output" "51821 proto" "uninstall without configured WARP keeps policy routes"
+assert_not_contains "$no_warp_output" "lookup 51821" "uninstall without configured WARP keeps policy rules"
 
 purge_output="$(PATH="$test_dir/bin:$PATH" AWG_FORGE_HOME="$test_dir" bash -s -- --dry-run --yes --purge < "$repo_root/uninstall.sh")"
 assert_contains "$purge_output" "DRY rm -rf data .env docker-compose.yml" "piped uninstall purges only with --purge"
@@ -132,13 +167,14 @@ printf 'OK   uninstall does not duplicate legacy WARP cleanup when WARP is the e
 have() {
   [[ "$1" == "iptables" || "$1" == "ip" ]]
 }
-output="$(cleanup_warp_policy)"
-assert_contains "$output" "DRY ip -4 rule flush table 51821 protocol 242" "WARP policy rule cleanup"
-assert_contains "$output" "DRY ip -4 route flush table 51821 proto 242" "WARP route cleanup"
+output="$(cleanup_warp_tunnel_policy awg0 10.8.0.0/24)"
+assert_contains "$output" "DRY ip -4 rule del from 10.8.0.0/24 lookup 51821 protocol 242" "scoped WARP policy rule cleanup"
+assert_contains "$output" "DRY ip -4 route del 10.8.0.0/24 dev awg0 table 51821 proto 242" "scoped WARP route cleanup"
+assert_not_contains "$output" "flush" "cleanup leaves other entries in the WARP routing table"
 
 printf 'OK   uninstall dry-run removes WARP policy routing\n'
 
-output="$(run_compose "docker compose" down --remove-orphans)"
-assert_equal "$output" "DRY docker compose down --remove-orphans" "Compose dry run"
+output="$(run_compose "docker compose" rm --stop --force awg-forge)"
+assert_equal "$output" "DRY docker compose rm --stop --force awg-forge" "Compose service-only dry run"
 
-printf 'OK   uninstall dry-run does not execute docker compose\n'
+printf 'OK   uninstall dry-run removes only the awg-forge Compose service\n'

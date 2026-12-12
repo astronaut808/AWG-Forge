@@ -315,7 +315,7 @@ If WARP is not configured yet, awg-forge automatically registers Cloudflare WARP
 
 `Maintenance` -> `WARP` is for operations: checking status, manually registering or re-registering WARP, restarting `warp0`, deleting WARP config, or importing a config manually.
 
-Deleting the WARP config always removes it locally; the cloud-side unregister afterwards is best-effort. If that unregister fails (logged as a warning only), the delete still succeeds and a stale WARP device may remain registered on the Cloudflare side.
+Deleting a registered WARP config first unregisters the device with Cloudflare. If Cloudflare rejects the request or the network call fails, awg-forge keeps the local config so you can retry. API clients retrying after an error must use a new `Idempotency-Key` or omit it.
 
 Manual import is only a fallback when you already have a Cloudflare WARP WireGuard/AmneziaWG config from an external generator or WARP client tool. In that case, open `Manual WARP config import`, paste the full config, and click `Import WARP config`. Optional AmneziaWG parameters are checked before the active config is replaced. The same checks run during backup restore and before applying a stored WARP config.
 

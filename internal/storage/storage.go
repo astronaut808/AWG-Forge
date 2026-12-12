@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/astronaut808/awg-forge/internal/config"
+	"golang.org/x/sys/unix"
 )
 
 type Store struct {
@@ -18,6 +19,54 @@ type Store struct {
 
 func New(dir string) Store {
 	return Store{dir: dir}
+}
+
+// Lock serializes a state transaction across processes. The directory remains
+// in place while state.json is replaced atomically.
+func (s Store) Lock() (func(), error) {
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return nil, err
+	}
+	dir, err := os.Open(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	return lockFile(dir)
+}
+
+// LockWarp fences WARP writes while deletion releases the state lock for I/O.
+func (s Store) LockWarp() (func(), error) {
+	return s.lockNamed(".warp.lock")
+}
+
+func (s Store) LockTrafficLimits() (func(), error) {
+	return s.lockNamed(".traffic-limits.lock")
+}
+
+func (s Store) lockNamed(name string) (func(), error) {
+	if err := os.MkdirAll(s.dir, 0700); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(filepath.Join(s.dir, name), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	return lockFile(file)
+}
+
+func lockFile(file *os.File) (func(), error) {
+	var err error
+	for {
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("acquire configuration lock: %w", err)
+	}
+	return func() { _ = file.Close() }, nil
 }
 
 func (s Store) StatePath() string { return filepath.Join(s.dir, "state.json") }

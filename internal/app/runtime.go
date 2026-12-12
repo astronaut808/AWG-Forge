@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,8 +31,11 @@ func (s *Service) RestartTunnel() error {
 }
 
 func (s *Service) RestartTunnelByID(tunnelID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	state, err := s.initLocked()
 	if err != nil {
 		return err
@@ -604,111 +608,108 @@ type runtimePeer struct {
 }
 
 func runtimeAWGShow(interfaceName string) (runtimeInterface, error) {
-	out, err := exec.Command("awg", "show", interfaceName).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "awg", "show", interfaceName).Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return runtimeInterface{}, fmt.Errorf("awg show %s failed: %w", interfaceName, err)
 	}
 	return parseRuntimeAWGShow(string(out)), nil
 }
 
-// awgShow is the test seam for ClientRuntimeSnapshot; never hold s.mu while calling it.
+// awgShow runs outside the state transaction.
 var awgShow = runtimeAWGShow
 
 var handshakeAgePartRE = regexp.MustCompile(`(?i)(\d+)\s+(day|hour|minute|second)s?`)
 
 func (s *Service) ClientRuntimeSnapshot(state config.State) (config.State, map[string]map[string]ClientRuntimeStatus) {
-	type snapshotClient struct {
-		id        string
-		publicKey string
-	}
-	type snapshotTunnel struct {
-		id            string
-		interfaceName string
-		enabled       bool
-		clients       []snapshotClient
-	}
-	s.mu.Lock()
-	if latest, err := s.initLocked(); err == nil {
+	s.runtimePoll.RLock()
+	defer s.runtimePoll.RUnlock()
+	if latest, err := s.Init(); err == nil {
 		state = latest
 	}
-	var tunnels []snapshotTunnel
+	type peerIdentity struct {
+		tunnelID  string
+		clientID  string
+		publicKey string
+	}
+	type observation struct {
+		interfaceName string
+		status        ClientRuntimeStatus
+	}
+	observed := make(map[peerIdentity]observation)
 	for _, tunnel := range state.Tunnels {
-		entry := snapshotTunnel{id: tunnel.ID, interfaceName: tunnel.InterfaceName, enabled: tunnel.Enabled}
-		for _, client := range tunnel.Clients {
-			entry.clients = append(entry.clients, snapshotClient{id: client.ID, publicKey: client.PublicKey})
-		}
-		tunnels = append(tunnels, entry)
-	}
-	s.mu.Unlock()
-	out := map[string]map[string]ClientRuntimeStatus{}
-	type lastSeenUpdate struct {
-		tunnelID string
-		clientID string
-		seenAt   time.Time
-	}
-	var updates []lastSeenUpdate
-	now := time.Now().UTC()
-	for _, tunnel := range tunnels {
-		clients := map[string]ClientRuntimeStatus{}
-		out[tunnel.id] = clients
-		if !tunnel.enabled {
+		if !tunnel.Enabled {
 			continue
 		}
-		show, err := awgShow(tunnel.interfaceName)
+		show, err := awgShow(tunnel.InterfaceName)
 		if err != nil {
 			continue
 		}
-		for _, client := range tunnel.clients {
-			peer, ok := show.Peers[client.publicKey]
+		now := time.Now().UTC()
+		for _, client := range tunnel.Clients {
+			peer, ok := show.Peers[client.PublicKey]
 			if !ok {
 				continue
 			}
 			seenAt := handshakeSeenAt(now, peer.LatestHandshake)
-			clients[client.id] = ClientRuntimeStatus{
+			status := ClientRuntimeStatus{
 				Present:         true,
 				LatestHandshake: peer.LatestHandshake,
 				LastSeenAt:      seenAt,
 				RxBytes:         peer.RxBytes,
 				TxBytes:         peer.TxBytes,
 			}
-			if !seenAt.IsZero() {
-				updates = append(updates, lastSeenUpdate{tunnelID: tunnel.id, clientID: client.id, seenAt: seenAt})
-			}
+			observed[peerIdentity{tunnel.ID, client.ID, client.PublicKey}] = observation{tunnel.InterfaceName, status}
 		}
 	}
-	if len(updates) == 0 {
-		return state, out
+	unlock, err := s.store.Lock()
+	if err == nil {
+		defer unlock()
+		var latest config.State
+		latest, err = s.store.Load()
+		if err == nil {
+			state = latest
+		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if latest, err := s.initLocked(); err == nil {
-		state = latest
+	if err != nil {
+		s.log("warn", "client.last_seen.persist_failed", "client last seen update could not reload state", nil, err)
 	}
 	changed := false
-	for _, update := range updates {
-		ti, ok := tunnelIndexByID(state, update.tunnelID)
-		if !ok {
-			continue
-		}
-		for ci := range state.Tunnels[ti].Clients {
-			if state.Tunnels[ti].Clients[ci].ID != update.clientID {
+	now := time.Now().UTC()
+	current := make(map[string]map[string]ClientRuntimeStatus, len(state.Tunnels))
+	for _, tunnel := range state.Tunnels {
+		peers := make(map[string]ClientRuntimeStatus)
+		current[tunnel.ID] = peers
+		for ci := range tunnel.Clients {
+			client := &tunnel.Clients[ci]
+			sample, ok := observed[peerIdentity{tunnel.ID, client.ID, client.PublicKey}]
+			if !ok {
 				continue
 			}
-			if shouldUpdateClientLastSeen(state.Tunnels[ti].Clients[ci], update.seenAt) {
-				state.Tunnels[ti].Clients[ci].EverConnected = true
-				state.Tunnels[ti].Clients[ci].LastSeenAt = update.seenAt
+			if tunnel.Enabled && tunnel.InterfaceName == sample.interfaceName && config.ClientActive(*client, now) {
+				peers[client.ID] = sample.status
+			}
+			seenAt := sample.status.LastSeenAt
+			if err == nil && !seenAt.IsZero() && shouldUpdateClientLastSeen(*client, seenAt) {
+				client.EverConnected = true
+				client.LastSeenAt = seenAt
 				changed = true
 			}
-			break
 		}
 	}
 	if changed {
-		state.UpdatedAt = now
+		if savedAt := time.Now().UTC(); savedAt.After(state.UpdatedAt) {
+			state.UpdatedAt = savedAt
+		}
 		if err := s.store.Save(state); err != nil {
 			s.log("warn", "client.last_seen.persist_failed", "client last seen update failed", nil, err)
 		}
 	}
-	return state, out
+	return state, current
 }
 
 func shouldUpdateClientLastSeen(client config.Client, seenAt time.Time) bool {

@@ -35,7 +35,7 @@ var serverHostRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0
 var transferRE = regexp.MustCompile(`^transfer:\s+(.+?) received,\s+(.+?) sent$`)
 
 type Service struct {
-	mu          sync.Mutex
+	runtimePoll sync.RWMutex
 	cfg         config.Config
 	store       storage.Store
 	audit       audit.Logger
@@ -214,8 +214,11 @@ func (s *Service) State() (config.State, error) {
 }
 
 func (s *Service) UpdateServerName(name string) (config.State, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return config.State{}, err
+	}
+	defer unlock()
 	name = strings.TrimSpace(name)
 	if err := config.ValidateServerName(name); err != nil {
 		return config.State{}, err
@@ -248,8 +251,11 @@ func (s *Service) SessionSecret() (string, error) {
 }
 
 func (s *Service) RenderAll() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return s.renderAllLocked()
 }
 
@@ -447,8 +453,11 @@ func (s *Service) UpdateTunnelProtocol(tunnelID, profileID string, params config
 }
 
 func (s *Service) updateTunnelProtocol(tunnelID, profileID string, params config.ProtocolParams, regenerateSecrets bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.store.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if !s.profileAvailable(profileID) {
 		return fmt.Errorf("unsupported protocol profile %q", profileID)
 	}

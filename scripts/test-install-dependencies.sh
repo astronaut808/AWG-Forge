@@ -226,7 +226,7 @@ done
   [[ "$(relay_runtime_mount)" == '      - ./runtime:/var/lib/awg-forge-relay:Z' ]]
   (
     selinux_volume_suffix() { :; }
-    relay_runtime_mount | grep -qx '          create_host_path: false'
+    relay_runtime_mount | grep -Fx '          create_host_path: false' >/dev/null
   )
   docker() { printf '%s\n' "$@" >"$test_dir/selinux-relay-validate.log"; }
   relay_validate fixture-image 0123456789abcdef 40124 exit.example.test 40123 auto auto
