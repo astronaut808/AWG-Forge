@@ -38,7 +38,7 @@ jobs:
           deno-version: v2.9.8
 
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26.13.1
           package-manager-cache: false
@@ -87,7 +87,13 @@ jobs:
         run: make api-contract
 
       - name: Check generated UI
-        run: git diff --exit-code -- internal/server/static
+        run: |
+          changes=$(git status --porcelain --untracked-files=all -- internal/server/static)
+          if [[ -n "$changes" ]]; then
+            printf '%s\n' "$changes"
+            echo "Run npm run ui:build and commit all generated assets." >&2
+            exit 1
+          fi
 
       - name: Install test browser
         run: npx --no-install playwright install --with-deps chromium
