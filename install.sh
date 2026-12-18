@@ -8,7 +8,6 @@ INSTALL_DIR_DEFAULT="/opt/awg-forge"
 ENV_FILE=".env"
 COMPOSE_FILE="docker-compose.yml"
 DATA_DIR="data"
-INSTALL_ACTION="fresh"
 DEFAULT_TUNNEL_UDP_PORT_RANGE="30000-49999"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -165,6 +164,12 @@ missing_host_packages() {
     have jq || printf '%s\n' jq
     return 0
   fi
+  if [[ "$mode" == upgrade ]]; then
+    have jq || printf '%s\n' jq
+    if ! have findmnt || ! have flock; then printf '%s\n' util-linux; fi
+    if ! have stat || ! have timeout; then printf '%s\n' coreutils; fi
+    return 0
+  fi
   have ip && have ss || { if [[ "$PACKAGE_FAMILY" == rpm ]]; then printf '%s\n' iproute; else printf '%s\n' iproute2; fi; }
   have iptables || printf '%s\n' iptables
   have openssl || printf '%s\n' openssl
@@ -261,12 +266,28 @@ EOF
   apt_install_missing "${packages[@]}"
 }
 
+require_local_upgrade_docker() {
+  local docker_endpoint
+  if ! docker_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" ||
+     [[ "$docker_endpoint" != unix://* || "${DOCKER_HOST:-unix://}" != unix://* ]]; then
+    fail "managed upgrade requires a local Docker daemon"
+    return 1
+  fi
+}
+
 ensure_host_dependencies() {
   local mode="${1:-server}"
   detect_distribution
   ok "distribution: $DISTRO_ID ${DISTRO_VERSION:-unknown version}"
   local install_engine=false install_compose=false
-  have docker || install_engine=true
+  if [[ "$mode" == upgrade ]]; then
+    # Upgrades never install the Docker engine; the daemon must already exist.
+    have docker || { fail "Docker is required for upgrading. Docker is not installed on this host."; return 1; }
+    require_local_upgrade_docker || return 1
+    docker info >/dev/null 2>&1 || { fail "Docker daemon is not reachable by the current user"; return 1; }
+  else
+    have docker || install_engine=true
+  fi
   host_compose_available "$mode" || install_compose=true
   local -a packages=()
   local package
@@ -309,7 +330,7 @@ ensure_host_dependencies() {
     fail "required host tools are still missing after preparation"
     return 1
   fi
-  if ! docker info >/dev/null 2>&1; then
+  if [[ "$mode" != upgrade ]] && ! docker info >/dev/null 2>&1; then
     if ! running_as_root || ! have systemctl; then
       fail "Docker daemon is not reachable; start Docker and run the installer with sudo"
       return 1
@@ -326,11 +347,11 @@ ensure_host_dependencies() {
     fail "Docker or Compose is still unavailable after preparation"
     return 1
   fi
-  if [[ "$mode" == relay ]]; then
-    ok "Docker and Compose are ready"
-  else
+  if [[ "$mode" == server ]]; then
     ensure_tun_device || return 1
     ok "Docker, Compose and TUN are ready"
+  else
+    ok "Docker and Compose are ready"
   fi
 }
 
@@ -620,12 +641,7 @@ start_compose_service() {
   $compose up -d --no-deps --force-recreate "$APP_NAME"
 }
 
-handle_existing_install() {
-  local compose="$1"
-  if ! existing_install_found; then
-    cleanup_stale_interfaces
-    return 0
-  fi
+choose_install_action() {
   printf '\n'
   bold "Existing install"
   [[ -f "$ENV_FILE" ]] && printf '%s\n' "- $ENV_FILE"
@@ -640,10 +656,10 @@ handle_existing_install() {
   choice="$(prompt "Choose action" "1")"
   case "$choice" in
     1) INSTALL_ACTION="reconfigure"; ok "continuing with existing data" ;;
-    2) full_reinstall "$compose" || return 1; INSTALL_ACTION="fresh" ;;
+    2) INSTALL_ACTION="reinstall" ;;
     3) INSTALL_ACTION="upgrade" ;;
     4) exit 0 ;;
-    *) warn "unknown choice"; handle_existing_install "$compose" ;;
+    *) warn "unknown choice"; choose_install_action ;;
   esac
 }
 
@@ -814,7 +830,7 @@ ensure_image_available() {
   exit 1
 }
 
-prepare_workdir() {
+installation_directory() {
   local script_dir
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P || true)"
   local target="${AWG_FORGE_HOME:-}"
@@ -825,8 +841,7 @@ prepare_workdir() {
       target="$INSTALL_DIR_DEFAULT"
     fi
   fi
-  mkdir -p "$target" && cd -P -- "$target" || return 1
-  ok "working directory: $target"
+  printf '%s' "$target"
 }
 
 backup_existing_env() {
@@ -1556,52 +1571,28 @@ EOF
   warn "previous installation restored from $backup_dir"
 }
 
-upgrade_main() (
-  bold "awg-forge upgrade"
-  if [[ "$(uname -s)" != "Linux" ]]; then
-    fail "install.sh is intended for Linux servers"
+check_upgrade_pending() {
+  local marker=.awg-forge-upgrade-pending
+  if [[ -e "$marker" || -L "$marker" ]]; then
+    fail "an interrupted upgrade needs manual recovery; inspect $marker for the backup location"
     return 1
   fi
-  if ! have docker || ! docker info >/dev/null 2>&1; then
-    fail "Docker daemon is not reachable by the current user"
-    return 1
-  fi
-  local compose
-  if ! compose="$(compose_cmd)"; then
-    fail "docker compose is not available"
-    return 1
-  fi
-  require_tty
-  if ! prepare_workdir; then
-    fail "could not open the installation directory"
-    return 1
-  fi
-  lock_installation || return 1
-  upgrade_locked "$compose"
-)
+}
 
 upgrade_locked() (
-  local compose="$1" directory data_path docker_endpoint
+  local compose="$1" directory data_path
   local marker=.awg-forge-upgrade-pending
   local -a base target target_files
   # Use the same managed Compose project for upgrade and rollback.
   local -x COMPOSE_FILE="$COMPOSE_FILE"
   local -x COMPOSE_REMOVE_ORPHANS=false
   read -r -a base <<<"$compose"
-  if [[ -e "$marker" || -L "$marker" ]]; then
-    fail "an interrupted upgrade needs manual recovery; inspect $marker for the backup location"
-    return 1
-  fi
   if ! command -v jq >/dev/null || ! command -v findmnt >/dev/null || ! command -v stat >/dev/null ||
      ! command -v timeout >/dev/null || ! command -v curl >/dev/null; then
     fail "managed upgrade requires jq, findmnt, stat, timeout, and curl"
     return 1
   fi
-  if ! docker_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" ||
-     [[ "$docker_endpoint" != unix://* || "${DOCKER_HOST:-unix://}" != unix://* ]]; then
-    fail "managed upgrade requires a local Docker daemon"
-    return 1
-  fi
+  require_local_upgrade_docker || return 1
   directory="$(pwd -P)" || return 1
   data_path="$(cd "$DATA_DIR" && pwd -P)" || return 1
   if ! upgrade_compose_can_validate_layout "${base[@]}"; then
@@ -2167,49 +2158,71 @@ main() (
     relay_main "$@"
     return
   fi
-  if [[ "${1:-}" == "upgrade" ]]; then
-    if (( $# != 1 )); then
-      fail "usage: install.sh upgrade"
-      exit 1
-    fi
-    upgrade_main
-    return
-  fi
-  if (( $# != 0 )); then
+  local INSTALL_ACTION=fresh
+  if [[ "${1:-}" == upgrade ]]; then
+    [[ $# == 1 ]] || { fail "usage: install.sh upgrade"; return 1; }
+    INSTALL_ACTION=upgrade
+    bold "awg-forge upgrade"
+  elif (( $# == 0 )); then
+    bold "awg-forge quick installer"
+    muted "Recommended mode: Docker host networking, Web UI bound to 127.0.0.1, access through SSH tunnel."
+  else
     fail "usage: install.sh [upgrade|relay]"
-    exit 1
-  fi
-  bold "awg-forge quick installer"
-  muted "Recommended mode: Docker host networking, Web UI bound to 127.0.0.1, access through SSH tunnel."
-  printf '\n'
-
-  if [[ "$(uname -s)" != "Linux" ]]; then
-    fail "install.sh is intended for Linux servers"
-    exit 1
-  fi
-  ok "Linux detected"
-  if [[ "$(uname -m)" != "x86_64" && "$IMAGE" == ghcr.io/astronaut808/awg-forge:* ]]; then
-    fail "official images currently support x86_64 only; use a compatible custom IMAGE for this architecture"
-    exit 1
-  fi
-
-  require_tty
-  ensure_host_dependencies || exit 1
-  local compose
-  compose="$(compose_cmd)"
-  ok "$compose found"
-  prepare_workdir || return 1
-  lock_installation || return 1
-  if [[ -e .awg-forge-upgrade-pending || -L .awg-forge-upgrade-pending ]]; then
-    fail "an interrupted upgrade needs manual recovery; inspect .awg-forge-upgrade-pending for the backup location"
     return 1
   fi
-
-  handle_existing_install "$compose" || return 1
-  if [[ "$INSTALL_ACTION" == "upgrade" ]]; then
-    upgrade_locked "$compose"
-    return
+  if [[ "$(uname -s)" != Linux ]]; then
+    fail "install.sh is intended for Linux servers"
+    return 1
   fi
+  require_tty
+  local target compose mode=server locked=false opened=false
+  target="$(installation_directory)" || return 1
+  if [[ -d "$target" ]]; then
+    cd -P -- "$target" || return 1
+    opened=true
+    ok "working directory: $PWD"
+    # A minimal host may need util-linux before we can lock the directory.
+    if have flock; then
+      lock_installation || return 1
+      locked=true
+    fi
+    check_upgrade_pending || return 1
+    if [[ "$INSTALL_ACTION" != upgrade ]] && existing_install_found; then
+      choose_install_action || return 1
+    fi
+  fi
+  if [[ "$INSTALL_ACTION" == upgrade ]]; then
+    if ! $opened || ! existing_install_found; then
+      fail "no existing installation to upgrade"
+      return 1
+    fi
+    mode=upgrade
+  elif [[ "$(uname -m)" != x86_64 && "$IMAGE" == ghcr.io/astronaut808/awg-forge:* ]]; then
+    fail "official images currently support x86_64 only; use a compatible custom IMAGE for this architecture"
+    return 1
+  fi
+  ensure_host_dependencies "$mode" || return 1
+  compose="$(compose_cmd)" || return 1
+  ok "$compose found"
+  if ! $opened; then
+    mkdir -p -- "$target" && cd -P -- "$target" || return 1
+    ok "working directory: $PWD"
+  fi
+  if ! $locked; then
+    lock_installation || return 1
+  fi
+  check_upgrade_pending || return 1
+  if existing_install_found; then
+    [[ "$INSTALL_ACTION" != fresh ]] || { fail "installation appeared during preparation; retry"; return 1; }
+  elif [[ "$INSTALL_ACTION" != fresh ]]; then
+    fail "installation disappeared during preparation; retry"
+    return 1
+  fi
+  case "$INSTALL_ACTION" in
+    upgrade) upgrade_locked "$compose"; return ;;
+    reinstall) full_reinstall "$compose" || return 1; INSTALL_ACTION=fresh ;;
+    fresh) cleanup_stale_interfaces ;;
+  esac
   local existing_state=false
   if [[ -f "$(state_path)" ]]; then
     existing_state=true

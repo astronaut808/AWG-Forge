@@ -7,9 +7,11 @@ source "$repo_root/install.sh"
 test_dir="$(mktemp -d)"
 trap 'rm -rf "$test_dir"' EXIT
 
+unset DOCKER_HOST DOCKER_CONTEXT
 require_tty() { :; }
-prepare_workdir() { cd "$CURRENT_CASE"; }
-have() { [[ "$1" == "docker" ]]; }
+upgrade_main() { AWG_FORGE_HOME="$CURRENT_CASE" main upgrade; }
+have() { [[ "$1" == docker || "$1" == flock ]]; }
+missing_host_packages() { :; }
 uname() { printf 'Linux'; }
 timeout() { shift 3; "$@"; }
 stat() {
@@ -402,6 +404,52 @@ assert_log_contains() {
     exit 1
   fi
 }
+
+# Bootstrap: an upgrade installs nothing when Docker and Compose already exist.
+DOCKER_LOG="$test_dir/upgrade-bootstrap-docker.log"
+: >"$DOCKER_LOG"
+ensure_host_dependencies upgrade >"$test_dir/upgrade-bootstrap.log" 2>&1
+if ! grep -Fq 'Docker and Compose are ready' "$test_dir/upgrade-bootstrap.log" || grep -Eq 'apt-get|dnf|systemctl' "$test_dir/upgrade-bootstrap.log"; then
+  printf 'FAIL upgrade bootstrap gate misbehaved\n' >&2
+  exit 1
+fi
+printf 'OK   upgrade bootstrap installs nothing when Docker and Compose exist\n'
+
+(
+  cd "$test_dir"
+  if AWG_FORGE_HOME=absent main upgrade >missing.log 2>&1; then exit 1; fi
+  [[ ! -e absent ]]
+  grep -q 'no existing installation' missing.log
+  mkdir interrupted
+  ln -s nowhere interrupted/.awg-forge-upgrade-pending
+  ensure_host_dependencies() { touch "$test_dir/unexpected-bootstrap"; return 1; }
+  if AWG_FORGE_HOME=interrupted main upgrade >pending.log 2>&1; then exit 1; fi
+  grep -q 'manual recovery' pending.log
+  [[ ! -e unexpected-bootstrap ]]
+)
+printf 'OK   upgrade rejects missing and interrupted installations before preparation\n'
+
+setup_case deferred-lock
+(
+  have() { [[ "$1" == docker ]]; }
+  lock_installation() { touch .awg-forge-upgrade-pending; }
+  if upgrade_main >deferred.log 2>&1; then exit 1; fi
+  grep -q 'Docker and Compose are ready' deferred.log
+  grep -q 'manual recovery' deferred.log
+  if grep -q 'pulled-image' "$DOCKER_LOG"; then exit 1; fi
+)
+printf 'OK   upgrade rechecks recovery marker after deferred locking\n'
+
+setup_case interactive-upgrade
+(
+  uname() { if [[ "$1" == -m ]]; then printf x86_64; else printf Linux; fi; }
+  prompt() { printf 3; }
+  ensure_tun_device() { return 1; }
+  cd "$test_dir"
+  AWG_FORGE_HOME=interactive-upgrade main
+)
+assert_log_contains 'pulled-image ghcr.io/astronaut808/awg-forge:latest'
+printf 'OK   interactive upgrade skips server dependencies and TUN\n'
 
 setup_case sqlite-off
 upgrade_main
