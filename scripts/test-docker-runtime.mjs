@@ -10,6 +10,8 @@ import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 
 const image = process.env.IMAGE ?? "awg-forge:local";
+// Set only for cross-version tests. The server still exports the client config.
+const clientImage = process.env.AWG_TEST_CLIENT_IMAGE ?? image;
 const token = `${process.pid}-${randomBytes(12).toString("hex")}`;
 const network = `awg-runtime-${token}`;
 const volume = `${network}-data`;
@@ -144,7 +146,7 @@ async function proveProfile(profile, index) {
     "--network", network,
     ...capabilityArgs(),
     "-v", `${configFile}:/run/client.conf:ro`,
-    "--entrypoint", "/bin/bash", image, "-ec", script,
+    "--entrypoint", "/bin/bash", clientImage, "-ec", script,
   ], { timeout: 90_000 });
   await docker(`handshake ${profile.id}`, [
     "exec", server, "sh", "-ec",

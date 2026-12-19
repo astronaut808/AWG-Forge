@@ -14,8 +14,13 @@ if existing_install_found; then
 fi
 
 (
-  cleanup_stale_interfaces() { touch "$test_dir/checked-stale-interfaces"; }
-  handle_existing_install ""
+  uname() { if [[ "$1" == -m ]]; then printf x86_64; else printf Linux; fi; }
+  require_tty() { :; }
+  lock_installation() { :; }
+  ensure_host_dependencies() { [[ "$1" == server ]]; }
+  compose_cmd() { printf 'docker compose'; }
+  cleanup_stale_interfaces() { touch "$test_dir/checked-stale-interfaces"; exit 0; }
+  AWG_FORGE_HOME="$test_dir" main
   [[ -f "$test_dir/checked-stale-interfaces" ]]
 )
 
@@ -42,11 +47,22 @@ if ! existing_install_found; then
   exit 1
 fi
 
+(
+  prompt() { read -r answer || return 1; printf '%s' "$answer"; }
+  choose_install_action <<< $'invalid\n3'
+  [[ "$INSTALL_ACTION" == upgrade ]]
+  attempts=0
+  warn() { attempts=$((attempts + 1)); [[ "$attempts" -lt 2 ]] || exit 1; }
+  if choose_install_action </dev/null; then exit 1; fi
+  [[ "$attempts" == 0 ]]
+)
+printf 'OK   menu handles retry and EOF\n'
+
 prompt() {
   printf '1'
 }
 
-handle_existing_install ""
+choose_install_action
 
 printf 'OK   existing install still reaches the action selection\n'
 
@@ -61,7 +77,9 @@ printf 'OK   existing install still reaches the action selection\n'
   cleanup_existing_runtime() { :; }
   cleanup_stale_interfaces() { touch "$reinstall_dir/checked-stale-interfaces"; }
   docker() { printf '%s\n' "$*" > "$reinstall_dir/docker-command"; }
-  handle_existing_install "docker compose"
+  choose_install_action
+  [[ "$INSTALL_ACTION" == reinstall ]]
+  full_reinstall "docker compose"
   [[ ! -e "$reinstall_dir/checked-stale-interfaces" ]]
   [[ "$(<"$reinstall_dir/docker-command")" == "compose rm --stop --force awg-forge" ]]
   start_compose_service "docker compose"
@@ -71,7 +89,7 @@ printf 'OK   existing install still reaches the action selection\n'
   : > .env
   : > docker-compose.yml
   docker() { return 73; }
-  if handle_existing_install "docker compose"; then
+  if full_reinstall "docker compose"; then
     printf 'FAIL   reinstall succeeded despite a Compose removal failure\n' >&2
     exit 1
   fi
@@ -84,7 +102,7 @@ prompt() {
   printf '3'
 }
 INSTALL_ACTION=fresh
-handle_existing_install ""
+choose_install_action
 if [[ "$INSTALL_ACTION" != "upgrade" ]]; then
   printf 'FAIL existing install did not select upgrade\n' >&2
   exit 1
@@ -328,7 +346,7 @@ printf 'OK   Docker image env does not contain tunnel init variables\n'
 
 missing_docker_dir="$test_dir/must-not-exist"
 INSTALL_DIR_DEFAULT="$missing_docker_dir"
-unset AWG_FORGE_HOME
+AWG_FORGE_HOME="$missing_docker_dir"
 uname() {
   if [[ "$1" == -m ]]; then printf x86_64; else printf Linux; fi
 }

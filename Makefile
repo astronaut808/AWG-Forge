@@ -15,11 +15,20 @@ test:
 test-race:
 	go test -race ./...
 
+# An early exit can return zero before the suite reaches its last assertion.
+define check-shell-suite
+	@echo "bash $(1)"
+	@set -o pipefail; bash $(1) | awk -v done_line='$(2)' '\
+		{ print; fflush() } $$0 == done_line { complete = 1 } \
+		END { if (!complete) { print "FAIL incomplete suite: $(1)"; exit 1 } }'
+endef
+
+test-shell: SHELL := /bin/bash
 test-shell:
 	for script in install.sh uninstall.sh scripts/*.sh; do bash -n "$$script" || exit; done
 	bash scripts/test-install.sh
-	bash scripts/test-install-dependencies.sh
-	bash scripts/test-upgrade.sh
+	$(call check-shell-suite,scripts/test-install-dependencies.sh,OK   dependency bootstrap scenarios passed)
+	$(call check-shell-suite,scripts/test-upgrade.sh,OK   upgrade regressions passed)
 	bash scripts/test-uninstall.sh
 	bash scripts/test-release-workflow.sh
 

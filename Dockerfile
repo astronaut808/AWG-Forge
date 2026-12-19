@@ -58,10 +58,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade 
   && check_version libc6 '2.41-12+deb13u6' \
   && check_version libssl3t64 '3.5.10-1~deb13u1' \
   && check_version libzstd1 '1.5.7+dfsg-1+deb13u1' \
-  && check_version login.defs '1:4.17.4-2+deb13u1' \
+  && check_version login.defs '1:4.17.5-0+deb13u1' \
   && check_version openssl '3.5.10-1~deb13u1' \
   && check_version openssl-provider-legacy '3.5.10-1~deb13u1' \
-  && check_version passwd '1:4.17.4-2+deb13u1' \
+  && check_version passwd '1:4.17.5-0+deb13u1' \
   && check_version zlib1g '1:1.3.dfsg+really1.3.1-1+deb13u1' \
   && rm -rf /var/lib/apt/lists/*
 

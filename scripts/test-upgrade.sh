@@ -7,9 +7,11 @@ source "$repo_root/install.sh"
 test_dir="$(mktemp -d)"
 trap 'rm -rf "$test_dir"' EXIT
 
+unset DOCKER_HOST DOCKER_CONTEXT
 require_tty() { :; }
-prepare_workdir() { cd "$CURRENT_CASE"; }
-have() { [[ "$1" == "docker" ]]; }
+upgrade_main() { AWG_FORGE_HOME="$CURRENT_CASE" main upgrade; }
+have() { [[ "$1" == docker || "$1" == flock ]]; }
+missing_host_packages() { :; }
 uname() { printf 'Linux'; }
 timeout() { shift 3; "$@"; }
 stat() {
@@ -179,10 +181,10 @@ docker() {
       fi
       data_path="$(pwd -P)/data"
       [[ "$target_layout" != wrong ]] || data_path="$(pwd -P)/other"
-      fixture_env "$target_config" "$target_db" "$target_apply" | jq --arg dir "$PWD" --arg data "$data_path" --arg extra "$target_mount" --arg option "$3" --arg image "$image_ref" --arg shape "$compose_env_file_shape" --arg apply_model "$apply_model" '
+      fixture_env "$target_config" "$target_db" "$target_apply" | jq --argjson devices "$target_devices" --arg dir "$PWD" --arg data "$data_path" --arg extra "$target_mount" --arg option "$3" --arg image "$image_ref" --arg shape "$compose_env_file_shape" --arg apply_model "$apply_model" '
         ($dir + "/.env") as $env |
         {services: {"awg-forge": ({
-          image: $image, container_name: "awg-forge", network_mode: "host",
+          devices: $devices, image: $image, container_name: "awg-forge", network_mode: "host",
           volumes: ([{type:"bind",source:$data,target:"/etc/awg-forge"}] +
             if $extra == "" then [] else [{type:"volume",target:$extra}] end)
         } + (if $option == "--no-interpolate" then
@@ -355,6 +357,7 @@ EOF
   existing_mount=""
   existing_config=""
   target_mount=""
+  target_devices='[]'
   target_layout=managed
   target_config=""
   target_db=""
@@ -402,6 +405,99 @@ assert_log_contains() {
     exit 1
   fi
 }
+
+# Bootstrap: an upgrade installs nothing when Docker and Compose already exist.
+DOCKER_LOG="$test_dir/upgrade-bootstrap-docker.log"
+: >"$DOCKER_LOG"
+ensure_host_dependencies upgrade >"$test_dir/upgrade-bootstrap.log" 2>&1
+if ! grep -Fq 'Docker and Compose are ready' "$test_dir/upgrade-bootstrap.log" || grep -Eq 'apt-get|dnf|systemctl' "$test_dir/upgrade-bootstrap.log"; then
+  printf 'FAIL upgrade bootstrap gate misbehaved\n' >&2
+  exit 1
+fi
+printf 'OK   upgrade bootstrap installs nothing when Docker and Compose exist\n'
+
+(
+  cd "$test_dir"
+  if AWG_FORGE_HOME=absent main upgrade >missing.log 2>&1; then exit 1; fi
+  [[ ! -e absent ]]
+  grep -q 'no existing installation' missing.log
+  mkdir interrupted
+  ln -s nowhere interrupted/.awg-forge-upgrade-pending
+  ensure_host_dependencies() { touch "$test_dir/unexpected-bootstrap"; return 1; }
+  if AWG_FORGE_HOME=interrupted main upgrade >pending.log 2>&1; then exit 1; fi
+  grep -q 'manual recovery' pending.log
+  [[ ! -e unexpected-bootstrap ]]
+)
+printf 'OK   upgrade rejects missing and interrupted installations before preparation\n'
+
+setup_case deferred-lock
+(
+  have() { [[ "$1" == docker ]]; }
+  lock_installation() { touch .awg-forge-upgrade-pending; }
+  if upgrade_main >deferred.log 2>&1; then exit 1; fi
+  grep -q 'Docker and Compose are ready' deferred.log
+  grep -q 'manual recovery' deferred.log
+  if grep -q 'pulled-image' "$DOCKER_LOG"; then exit 1; fi
+)
+printf 'OK   upgrade rechecks recovery marker after deferred locking\n'
+
+setup_case newline-home
+(
+  ensure_host_dependencies() { touch unexpected-bootstrap; return 1; }
+  if AWG_FORGE_HOME="$CURRENT_CASE"$'\n' main upgrade >upgrade.log 2>&1; then exit 1; fi
+  grep -q 'cannot contain a newline' upgrade.log
+  [[ ! -e unexpected-bootstrap ]]
+  script_home="$CURRENT_CASE"$'\n'
+  mkdir "$script_home"
+  cp "$repo_root/install.sh" "$script_home/install.sh"
+  touch "$script_home/.env.example"
+  # shellcheck disable=SC1091
+  source "$script_home/install.sh"
+  unset AWG_FORGE_HOME
+  if installation_directory >directory.log 2>&1; then exit 1; fi
+  grep -q 'cannot contain a newline' directory.log
+)
+printf 'OK   newline home rejected\n'
+
+setup_case standalone-fallback
+(
+  have() { [[ "$1" == docker || "$1" == flock || "$1" == docker-compose ]]; }
+  compose_no_interpolate=false
+  docker-compose() {
+    local compose_no_interpolate=true
+    printf 'standalone %s\n' "$*" >>"$DOCKER_LOG"
+    docker compose "$@"
+  }
+  upgrade_main
+)
+assert_log_contains 'standalone stop awg-forge'
+grep -Eq '^standalone .* up -d ' "$DOCKER_LOG"
+printf 'OK   compatible standalone selected\n'
+
+setup_case missing-tun
+(
+  tun_device_available() { return 1; }
+  for target_devices in '["/dev/net/tun:/dev/net/tun"]' '[{"source":"/dev/net/tun","target":"/dev/net/tun"}]'; do
+    if upgrade_main >upgrade.log 2>&1; then exit 1; fi
+    grep -q 'Compose requires /dev/net/tun' upgrade.log
+    if grep -q '^compose stop ' "$DOCKER_LOG"; then exit 1; fi
+  done
+  tun_device_available() { return 0; }
+  upgrade_main
+)
+assert_log_contains 'compose stop awg-forge'
+printf 'OK   missing required TUN blocks stop\n'
+
+setup_case interactive-upgrade
+(
+  uname() { if [[ "$1" == -m ]]; then printf x86_64; else printf Linux; fi; }
+  prompt() { printf 3; }
+  ensure_tun_device() { return 1; }
+  cd "$test_dir"
+  AWG_FORGE_HOME=interactive-upgrade main
+)
+assert_log_contains 'pulled-image ghcr.io/astronaut808/awg-forge:latest'
+printf 'OK   interactive upgrade skips server dependencies and TUN\n'
 
 setup_case sqlite-off
 upgrade_main

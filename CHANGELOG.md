@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.21.5 - 2026-12-19
+
+### Security
+
+- Require Debian's fix for CVE-2026-150246 in the runtime image. Both `login.defs` and `passwd` must be at least `1:4.17.5-0+deb13u1`.
+
+### Fixed
+
+- Use the same dependency checks for `install.sh upgrade` and the interactive upgrade option. On supported distributions, offer to install missing tools and Compose after confirmation. Reuse compatible standalone Compose and reject remote or unreachable Docker daemons before installing packages.
+- Fail CI if the dependency or upgrade test suite exits successfully before its final check.
+
+### Changed
+
+- Update the bundled [amneziawg-go runtime](https://github.com/amnezia-vpn/amneziawg-go/commit/1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11) to `1015ffbe5c7c`. AWG-Forge keeps its existing transparent UDP relay and does not configure Relay Path.
+- Update application dependencies including SQLite, ACME and Go networking libraries. Refresh the Web UI dependencies, browser tests and Node.js setup action.
+
 ## v0.21.4 - 2026-12-12
 
 ### Fixed

@@ -10,6 +10,7 @@ run_case() (
   local scenario="$1" log="$test_dir/$1.log"
   local engine=false compose=false tools=false daemon=false root=true tun=true
   local packages_fail=false update_fail=false denied=false conflict=false remote=false
+  unset DOCKER_HOST DOCKER_CONTEXT
   local expected=success
   : >"$log"
   case "$scenario" in
@@ -23,6 +24,16 @@ run_case() (
     tools-only) engine=true; compose=true; daemon=true ;;
     stopped) engine=true; compose=true; tools=true ;;
     unsupported) expected=failure ;;
+    upgrade-ready|upgrade-unsupported-ready) engine=true; compose=true; daemon=true; tools=true; tun=false ;;
+    upgrade-standalone) engine=true; daemon=true; tools=true; root=false ;;
+    upgrade-remote) engine=true; daemon=true; remote=true; expected=failure ;;
+    upgrade-host) engine=true; daemon=true; DOCKER_HOST=tcp://fixture.invalid:2376; expected=failure ;;
+    upgrade-unreachable) engine=true; expected=failure ;;
+    upgrade-missing-tools) engine=true; compose=true; daemon=true; tools=false ;;
+    upgrade-no-docker) expected=failure ;;
+    upgrade-compose-only) engine=true; daemon=true; tools=true ;;
+    upgrade-declined) engine=true; compose=true; daemon=true; tools=false; denied=true; expected=failure ;;
+    upgrade-unsupported) engine=true; daemon=true; tools=false; expected=failure ;;
     unsupported-ready) engine=true; compose=true; tools=true; daemon=true ;;
     unprivileged) root=false; expected=failure ;;
     declined) denied=true; expected=failure ;;
@@ -41,7 +52,7 @@ run_case() (
   detect_distribution() {
     DISTRO_ID=ubuntu; DISTRO_VERSION=24.04; DISTRO_CODENAME=noble
     PACKAGE_FAMILY=apt; DOCKER_REPO_DISTRO=ubuntu
-    if [[ "$scenario" == unsupported* ]]; then DISTRO_ID=alpine; fi
+    if [[ "$scenario" == unsupported* || "$scenario" == upgrade-unsupported* ]]; then DISTRO_ID=alpine; fi
     if [[ "$scenario" == centos || "$scenario" == rhel || "$scenario" == rpm-* ]]; then
       DISTRO_ID=rhel; DISTRO_VERSION=9.6; DISTRO_CODENAME=""
       PACKAGE_FAMILY=rpm; DOCKER_REPO_DISTRO=rhel
@@ -52,14 +63,16 @@ run_case() (
   have() {
     case "$1" in
       docker) "$engine" ;;
-      docker-compose) [[ "$scenario" == relay-compose-only ]] ;;
+      docker-compose) [[ "$scenario" == relay-compose-only || "$scenario" == upgrade-standalone ]] ;;
       *) return 0 ;;
     esac
   }
-  docker-compose() { [[ "$scenario" == relay-compose-only && "$1" == version ]]; }
+  docker-compose() { have docker-compose && [[ "$1" == version ]]; }
   missing_host_packages() {
     if ! $tools; then
-      if [[ "${1:-server}" == relay ]]; then
+      if [[ "$scenario" == upgrade-* ]]; then
+        printf '%s\n' jq util-linux coreutils
+      elif [[ "${1:-server}" == relay ]]; then
         printf '%s\n' iproute2 jq
       else
         printf '%s\n' iproute2 kmod
@@ -71,7 +84,9 @@ run_case() (
       'compose version') "$compose" ;;
       info) "$engine" && "$daemon" ;;
       'context show') if $remote; then printf remote; else printf default; fi ;;
-      'context inspect --format {{.Endpoints.docker.Host}}') printf 'tcp://fixture.invalid:2376\n' ;;
+      'context inspect --format {{.Endpoints.docker.Host}}')
+        if $remote || [[ "$scenario" == relay-* ]]; then printf 'tcp://fixture.invalid:2376\n'
+        else printf 'unix:///var/run/docker.sock\n'; fi ;;
       *) printf 'unexpected Docker command: %s\n' "$*" >&2; return 1 ;;
     esac
   }
@@ -126,6 +141,8 @@ run_case() (
     esac
     # The fixture reports a remote context to stop before touching the host.
     relay_main "${args[@]}" >"$test_dir/$scenario.out" 2>&1 || actual=failure
+  elif [[ "$scenario" == upgrade-* ]]; then
+    ensure_host_dependencies upgrade >"$test_dir/$scenario.out" 2>&1 || actual=failure
   else
     ensure_host_dependencies >"$test_dir/$scenario.out" 2>&1 || actual=failure
   fi
@@ -135,7 +152,22 @@ run_case() (
     exit 1
   fi
   case "$scenario" in
-    ready|unsupported-ready|no-tun|remote-context)
+    upgrade-standalone)
+      [[ ! -s "$log" && "$(compose_cmd)" == docker-compose ]] ;;
+    upgrade-remote|upgrade-host)
+      [[ ! -s "$log" ]]
+      grep -q 'requires a local Docker daemon' "$test_dir/$scenario.out" ;;
+    upgrade-no-docker|upgrade-unreachable|upgrade-unsupported)
+      [[ ! -s "$log" ]] ;;
+    upgrade-declined)
+      [[ "$(cat "$log")" == "confirm Install missing dependencies"* && "$(wc -l <"$log")" -eq 1 ]] ;;
+    upgrade-missing-tools)
+      grep -q 'apt-get install -y --no-install-recommends --no-remove --no-upgrade jq util-linux coreutils$' "$log"
+      if grep -Eq 'docker-ce|docker-compose-plugin|systemctl' "$log"; then exit 1; fi ;;
+    upgrade-compose-only)
+      grep -q 'apt-get install -y --no-install-recommends --no-remove --no-upgrade docker-compose-plugin$' "$log"
+      if grep -Eq 'docker-ce|containerd.io|systemctl' "$log"; then exit 1; fi ;;
+    upgrade-ready|upgrade-unsupported-ready|ready|unsupported-ready|no-tun|remote-context)
       [[ ! -s "$log" ]] ;;
     unsupported|unprivileged)
       [[ ! -s "$log" ]] ;;
@@ -186,12 +218,20 @@ run_case() (
   printf 'OK   dependency case %s\n' "$scenario"
 )
 
-for scenario in fresh relay-fresh relay-ready relay-compose-only relay-invalid relay-status relay-remove ready compose-only tools-only stopped unsupported unsupported-ready unprivileged declined confirmation-read-failure conflicting-runtime package-failure update-failure no-tun remote-context service-failure centos rhel rpm-compose-only rpm-conflict rpm-package-failure; do
+for scenario in upgrade-ready upgrade-standalone upgrade-missing-tools upgrade-no-docker upgrade-compose-only \
+  upgrade-declined upgrade-unsupported upgrade-unsupported-ready upgrade-remote upgrade-host upgrade-unreachable \
+  fresh relay-fresh relay-ready relay-compose-only relay-invalid relay-status relay-remove ready compose-only tools-only stopped unsupported unsupported-ready unprivileged declined confirmation-read-failure conflicting-runtime package-failure update-failure no-tun remote-context service-failure centos rhel rpm-compose-only rpm-conflict rpm-package-failure; do
   run_case "$scenario"
 done
 
 (
   source "$repo_root/install.sh"
+  have() { return 1; }
+  upgrade_packages="$(missing_host_packages upgrade | sed '/^ca-certificates$/d')"
+  [[ "$upgrade_packages" == $'curl\ngawk\njq\nutil-linux\ncoreutils' ]]
+  have() { [[ "$1" != flock && "$1" != timeout ]]; }
+  [[ "$(missing_host_packages upgrade | sed '/^ca-certificates$/d')" == $'util-linux\ncoreutils' ]]
+  printf 'OK   upgrade maps missing tools to packages\n'
   have() { return 0; }
   for distro in 'ubuntu:22.04:jammy' 'ubuntu:24.04:noble' 'ubuntu:26.04:resolute' 'debian:12:bookworm' 'debian:13:trixie' 'centos:9:' 'centos:10:' 'rhel:8.10:' 'rhel:9.6:' 'rhel:10.0:'; do
     IFS=: read -r DISTRO_ID DISTRO_VERSION DISTRO_CODENAME <<<"$distro"
