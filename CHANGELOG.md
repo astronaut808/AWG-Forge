@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Update the bundled [amneziawg-go runtime](https://github.com/amnezia-vpn/amneziawg-go/commit/1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11) to `1015ffbe5c7c`. AWG-Forge keeps its existing transparent UDP relay and does not configure Relay Path.
 - Update application dependencies including SQLite, ACME and Go networking libraries. Refresh the Web UI dependencies, browser tests and Node.js setup action.
 
 ## v0.21.4 - 2026-12-12

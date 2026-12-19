@@ -329,7 +329,7 @@ Doctor checks WARP runtime, policy rules, and WARP-aware firewall expectations f
 
 AWG 3.x is included in the standard Docker image as one experimental profile. Selecting it in the Web UI is the explicit opt-in: the upstream 3.x implementation is still evolving, so enable and use the complete profile at your own risk. Existing tunnels are not converted, and AWG 2.0 remains the default and supported production profile.
 
-The image pins `amneziawg-go` at commit `08fe3d33bbb1` and `amneziawg-tools` 3.1.20260812, forces AWG 3.x through userspace, and exposes the `awg_3` profile without a separate environment flag, image, or Compose override. The profile reuses the same generated QUIC Initial-like `I1` mechanism as AWG 2.0.
+The image pins `amneziawg-go` at commit `1015ffbe5c7c` and `amneziawg-tools` 3.1.20260812, forces AWG 3.x through userspace, and exposes the `awg_3` profile without a separate environment flag, image, or Compose override. The profile reuses the same generated QUIC Initial-like `I1` mechanism as AWG 2.0.
 
 Client export supports downloaded `.conf`, the AmneziaWG QR containing that raw config, a typed structured AmneziaVPN QR, and `vpn://` containing base64url-encoded raw `.conf`. AmneziaVPN 5.0.1.5 is the minimum supported target for AWG 3.1 interoperability; do not use 5.0.0.5. `.conf` remains the stable fallback for client- or platform-specific import failures.
 

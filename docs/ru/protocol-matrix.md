@@ -9,11 +9,11 @@ awg-forge — запускатор и менеджер существующих 
 | `awg_legacy_1_0` | Реализован | Рендерит Legacy / 1.0 поля `Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1-H4`. Defaults генерируются для обфускации, а не для WireGuard fallback. |
 | `awg_1_5` | Реализован | Добавляет `I1-I5` signature/masking packets в клиентские конфиги. Defaults включают DNS-like `I1` и небольшую CPS-цепочку для `I2-I5`. |
 | `awg_2_0` | Реализован | Использует `I1-I5`, добавляет `S3/S4`, поддерживает ranges для `H1-H4`, валидирует непересечение ranges и рендерит fresh configs. Defaults используют генерируемый QUIC Initial-like `I1`. `.conf` импорт проверен на desktop и iOS с совместимыми AmneziaVPN builds. |
-| `awg_3` | Экспериментальный | Один профиль семейства AWG 3.x входит в стандартный образ и помечен как экспериментальный в Web UI. Использует закрепленные userspace-исходники `amneziawg-go` (коммит `08fe3d33bbb1`) и `amneziawg-tools` 3.1.20260812 и рендерит `HeaderProtectionKey`, диапазоны AWG3, `RandomTrailers` и `DisableCookies`. Экспорт поддерживает `.conf`, QR с исходным конфигом для AmneziaWG, структурированный QR для AmneziaVPN и `vpn://`; kernel runtime и использование в production намеренно не поддерживаются. |
+| `awg_3` | Экспериментальный | Один профиль семейства AWG 3.x входит в стандартный образ и помечен как экспериментальный в Web UI. Использует закрепленные userspace-исходники `amneziawg-go` (коммит `1015ffbe5c7c`) и `amneziawg-tools` 3.1.20260812 и рендерит `HeaderProtectionKey`, диапазоны AWG3, `RandomTrailers` и `DisableCookies`. Экспорт поддерживает `.conf`, QR с исходным конфигом для AmneziaWG, структурированный QR для AmneziaVPN и `vpn://`; kernel runtime и использование в production намеренно не поддерживаются. |
 
 ## Границы экспериментального AWG 3.x
 
-Единый экспериментальный профиль AWG 3.x построен по текущему self-hosted генератору AmneziaVPN и закреплённым ревизиям `amneziawg-go` (`08fe3d33bbb1`) и `amneziawg-tools` (3.1.20260812). Он использует:
+Единый экспериментальный профиль AWG 3.x построен по текущему self-hosted генератору AmneziaVPN и закреплённым ревизиям `amneziawg-go` (`1015ffbe5c7c`) и `amneziawg-tools` (3.1.20260812). Он использует:
 
 - `Jc`, `Jmin`, `Jmax`, `S1-S4`, `H1-H4`, `I1-I5`;
 - `HeaderProtectionKey`, который генерируется один раз для туннеля и не попадает в публичное состояние и диагностику; аутентифицированный экспорт клиента включает ключ, потому что он необходим клиенту;
@@ -121,7 +121,7 @@ AWG 2.0 по умолчанию использует рандомизирова�
 - [AmneziaWG docs](https://docs.amnezia.org/documentation/amnezia-wg/)
 - [Using AmneziaWG 2.0 on self-hosted servers](https://docs.amnezia.org/documentation/instructions/new-amneziawg-selfhosted/)
 - [amnezia-vpn/amneziawg-go README](https://github.com/amnezia-vpn/amneziawg-go)
-- [Закреплённый коммит amneziawg-go `08fe3d33bbb1`](https://github.com/amnezia-vpn/amneziawg-go/commit/08fe3d33bbb116be09a6183d02609311b8b0c9e8)
+- [Закреплённый коммит amneziawg-go `1015ffbe5c7c`](https://github.com/amnezia-vpn/amneziawg-go/commit/1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11)
 - [Исправление парсера amneziawg-apple v3.1.3](https://github.com/amnezia-vpn/amneziawg-apple/pull/43)
 - [Стабильный релиз AmneziaVPN 5.0.1.5](https://github.com/amnezia-vpn/amnezia-client/releases/tag/5.0.1.5)
 - [Проблема cross-version совместимости AWG 3.1 в AmneziaVPN](https://github.com/amnezia-vpn/amnezia-client/issues/3016)
