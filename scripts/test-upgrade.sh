@@ -181,10 +181,10 @@ docker() {
       fi
       data_path="$(pwd -P)/data"
       [[ "$target_layout" != wrong ]] || data_path="$(pwd -P)/other"
-      fixture_env "$target_config" "$target_db" "$target_apply" | jq --arg dir "$PWD" --arg data "$data_path" --arg extra "$target_mount" --arg option "$3" --arg image "$image_ref" --arg shape "$compose_env_file_shape" --arg apply_model "$apply_model" '
+      fixture_env "$target_config" "$target_db" "$target_apply" | jq --argjson devices "$target_devices" --arg dir "$PWD" --arg data "$data_path" --arg extra "$target_mount" --arg option "$3" --arg image "$image_ref" --arg shape "$compose_env_file_shape" --arg apply_model "$apply_model" '
         ($dir + "/.env") as $env |
         {services: {"awg-forge": ({
-          image: $image, container_name: "awg-forge", network_mode: "host",
+          devices: $devices, image: $image, container_name: "awg-forge", network_mode: "host",
           volumes: ([{type:"bind",source:$data,target:"/etc/awg-forge"}] +
             if $extra == "" then [] else [{type:"volume",target:$extra}] end)
         } + (if $option == "--no-interpolate" then
@@ -357,6 +357,7 @@ EOF
   existing_mount=""
   existing_config=""
   target_mount=""
+  target_devices='[]'
   target_layout=managed
   target_config=""
   target_db=""
@@ -439,6 +440,53 @@ setup_case deferred-lock
   if grep -q 'pulled-image' "$DOCKER_LOG"; then exit 1; fi
 )
 printf 'OK   upgrade rechecks recovery marker after deferred locking\n'
+
+setup_case newline-home
+(
+  ensure_host_dependencies() { touch unexpected-bootstrap; return 1; }
+  if AWG_FORGE_HOME="$CURRENT_CASE"$'\n' main upgrade >upgrade.log 2>&1; then exit 1; fi
+  grep -q 'cannot contain a newline' upgrade.log
+  [[ ! -e unexpected-bootstrap ]]
+  script_home="$CURRENT_CASE"$'\n'
+  mkdir "$script_home"
+  cp "$repo_root/install.sh" "$script_home/install.sh"
+  touch "$script_home/.env.example"
+  # shellcheck disable=SC1091
+  source "$script_home/install.sh"
+  unset AWG_FORGE_HOME
+  if installation_directory >directory.log 2>&1; then exit 1; fi
+  grep -q 'cannot contain a newline' directory.log
+)
+printf 'OK   newline home rejected\n'
+
+setup_case standalone-fallback
+(
+  have() { [[ "$1" == docker || "$1" == flock || "$1" == docker-compose ]]; }
+  compose_no_interpolate=false
+  docker-compose() {
+    local compose_no_interpolate=true
+    printf 'standalone %s\n' "$*" >>"$DOCKER_LOG"
+    docker compose "$@"
+  }
+  upgrade_main
+)
+assert_log_contains 'standalone stop awg-forge'
+grep -Eq '^standalone .* up -d ' "$DOCKER_LOG"
+printf 'OK   compatible standalone selected\n'
+
+setup_case missing-tun
+(
+  tun_device_available() { return 1; }
+  for target_devices in '["/dev/net/tun:/dev/net/tun"]' '[{"source":"/dev/net/tun","target":"/dev/net/tun"}]'; do
+    if upgrade_main >upgrade.log 2>&1; then exit 1; fi
+    grep -q 'Compose requires /dev/net/tun' upgrade.log
+    if grep -q '^compose stop ' "$DOCKER_LOG"; then exit 1; fi
+  done
+  tun_device_available() { return 0; }
+  upgrade_main
+)
+assert_log_contains 'compose stop awg-forge'
+printf 'OK   missing required TUN blocks stop\n'
 
 setup_case interactive-upgrade
 (

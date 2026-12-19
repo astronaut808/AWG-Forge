@@ -47,6 +47,17 @@ if ! existing_install_found; then
   exit 1
 fi
 
+(
+  prompt() { read -r answer || return 1; printf '%s' "$answer"; }
+  choose_install_action <<< $'invalid\n3'
+  [[ "$INSTALL_ACTION" == upgrade ]]
+  attempts=0
+  warn() { attempts=$((attempts + 1)); [[ "$attempts" -lt 2 ]] || exit 1; }
+  if choose_install_action </dev/null; then exit 1; fi
+  [[ "$attempts" == 0 ]]
+)
+printf 'OK   menu handles retry and EOF\n'
+
 prompt() {
   printf '1'
 }

@@ -116,6 +116,8 @@ By default, the script pulls the image configured for the `awg-forge` service in
 
 Both `install.sh upgrade` and option `3` require an existing, reachable local Docker Engine. The installer never installs or starts the Engine during an upgrade. It reuses a compatible `docker compose` or `docker-compose`. On the supported distributions listed above, it offers to install missing host tools (including `awk`), CA certificates and, if neither Compose command works, the Compose plugin. Installing packages requires root and your confirmation.
 
+If the Compose plugin cannot report the required JSON and `env_file` metadata, the installer tries standalone `docker-compose`. Before stopping the container it checks that `/dev/net/tun` is present if Compose maps that host device. Installation paths containing newlines are rejected. Closing the action prompt cancels installation.
+
 The installer checks the running container, the resolved target Compose service, and host mount points before stopping the service. It uses the project name recorded on the existing container, including when the installation directory is reached through a symlink. It requires a local Docker daemon, Compose that produces resolved JSON and reports `env_file` in its config model, and the host tools `flock`, `findmnt`, `jq`, `stat`, `timeout`, and `curl`. If Compose cannot provide these results, update it and retry. Installation, reconfiguration, upgrade, and uninstall use one lock per installation directory.
 
 Immediately before stopping the container, the installer compares the device and inode of its live data mount with the host data directory using `stat` on both sides. If the identifiers differ or cannot be read, it aborts before stopping the container.

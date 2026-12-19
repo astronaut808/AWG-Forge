@@ -363,11 +363,13 @@ host_compose_available() {
   fi
 }
 
+tun_device_available() { [[ -c /dev/net/tun ]]; }
+
 ensure_tun_device() {
-  if [[ ! -c /dev/net/tun ]] && running_as_root && have modprobe; then
+  if ! tun_device_available && running_as_root && have modprobe; then
     modprobe tun || true
   fi
-  if [[ ! -c /dev/net/tun ]]; then
+  if ! tun_device_available; then
     fail "/dev/net/tun is unavailable; enable TUN in the kernel or VPS provider settings"
     return 1
   fi
@@ -653,14 +655,17 @@ choose_install_action() {
   printf '3) Upgrade image, keep data and run required database migrations\n'
   printf '4) Abort\n'
   local choice
-  choice="$(prompt "Choose action" "1")"
-  case "$choice" in
-    1) INSTALL_ACTION="reconfigure"; ok "continuing with existing data" ;;
-    2) INSTALL_ACTION="reinstall" ;;
-    3) INSTALL_ACTION="upgrade" ;;
-    4) exit 0 ;;
-    *) warn "unknown choice"; choose_install_action ;;
-  esac
+  while true; do
+    choice="$(prompt "Choose action" "1")" || return 1
+    case "$choice" in
+      1) INSTALL_ACTION="reconfigure"; ok "continuing with existing data" ;;
+      2) INSTALL_ACTION="reinstall" ;;
+      3) INSTALL_ACTION="upgrade" ;;
+      4) exit 0 ;;
+      *) warn "unknown choice"; continue ;;
+    esac
+    return 0
+  done
 }
 
 validate_port() {
@@ -830,19 +835,25 @@ ensure_image_available() {
   exit 1
 }
 
-installation_directory() {
-  local script_dir
-  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P || true)"
+installation_directory() (
   local target="${AWG_FORGE_HOME:-}"
   if [[ -z "$target" ]]; then
-    if [[ -n "$script_dir" && -f "$script_dir/install.sh" && -f "$script_dir/.env.example" ]]; then
-      target="$script_dir"
-    else
-      target="$INSTALL_DIR_DEFAULT"
+    # Keep trailing newlines intact until validation, including in the script directory.
+    local script_dir=. CDPATH=
+    if [[ "${BASH_SOURCE[0]}" == */* ]]; then
+      script_dir="${BASH_SOURCE[0]%/*}/"
+    fi
+    target="$INSTALL_DIR_DEFAULT"
+    if cd -P -- "$script_dir" 2>/dev/null && [[ -f install.sh && -f .env.example ]]; then
+      target="$PWD"
     fi
   fi
+  if [[ "$target" == *$'\n'* ]]; then
+    fail "installation directory cannot contain a newline"
+    return 1
+  fi
   printf '%s' "$target"
-}
+)
 
 backup_existing_env() {
   if [[ ! -f "$ENV_FILE" ]]; then
@@ -1579,6 +1590,18 @@ check_upgrade_pending() {
   fi
 }
 
+upgrade_check_tun() {
+  local required
+  required="$("$@" config --format json awg-forge 2>/dev/null |
+    jq -r '.services["awg-forge"].devices // [] |
+      any(.[]; (if type == "string" then split(":")[0] else .source end) == "/dev/net/tun")')" || return 1
+  [[ "$required" == true || "$required" == false ]] || return 1
+  if [[ "$required" == true ]] && ! tun_device_available; then
+    fail "Compose requires /dev/net/tun; restore the device before upgrading"
+    return 1
+  fi
+}
+
 upgrade_locked() (
   local compose="$1" directory data_path
   local marker=.awg-forge-upgrade-pending
@@ -1596,8 +1619,15 @@ upgrade_locked() (
   directory="$(pwd -P)" || return 1
   data_path="$(cd "$DATA_DIR" && pwd -P)" || return 1
   if ! upgrade_compose_can_validate_layout "${base[@]}"; then
-    fail "this Docker Compose version cannot report the required JSON config and env_file metadata; update Docker Compose and retry"
-    return 1
+    if [[ "$compose" == "docker compose" ]] && have docker-compose &&
+       docker-compose version >/dev/null 2>&1 && upgrade_compose_can_validate_layout docker-compose; then
+      compose=docker-compose
+      base=(docker-compose)
+      ok "using compatible standalone docker-compose"
+    else
+      fail "this Docker Compose version cannot report the required JSON config and env_file metadata; update Docker Compose and retry"
+      return 1
+    fi
   fi
   if ! upgrade_host_layout "$directory" "$data_path"; then
     fail "target Compose service or on-disk layout cannot be restored safely; use a manual upgrade"
@@ -1728,6 +1758,7 @@ upgrade_locked() (
   if [[ "$target_apply" != false ]]; then
     baseline_warp_policy="$(upgrade_warp_policy_commands timeout -k 1s 4s docker exec "$container_id" ip)" || baseline_warp_policy=unknown
   fi
+  upgrade_check_tun "${target[@]}" || return 1
   backup_dir="$(mktemp -d "upgrade-backup-$(date -u +%Y%m%d-%H%M%S).XXXXXX")" || return 1
   if ! "${base[@]}" stop awg-forge; then
     fail "could not stop the current container"
