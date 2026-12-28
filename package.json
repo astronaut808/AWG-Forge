@@ -12,18 +12,18 @@
     "@mantine/core": "9.9.1",
     "@mantine/hooks": "9.9.1",
     "@playwright/test": "1.66.1",
-    "@tabler/icons-react": "3.59.0",
+    "@tabler/icons-react": "3.61.0",
     "@types/node": "26.6.12",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
-    "aislop": "0.25.0",
+    "aislop": "0.25.1",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "typescript": "7.1.2",
-    "vite": "8.4.4"
+    "vite": "8.4.5"
   },
   "engines": {
     "node": ">=26.13.0 <27",
