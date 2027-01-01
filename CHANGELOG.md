@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.22.0 - 2026-12-31
+
+### Breaking
+
+- Replace newly installed per-ID UDP relay projects with one shared relay manager per host. Existing legacy relay projects can keep running alongside it; migrate each ID before applying it with a v0.22.0 panel command. The current installer supports shared-manager commands from panels v0.21.0–v0.21.5 and v0.22.0, and legacy per-ID commands only through v0.21.5. Panels v0.21.0 and v0.21.1 use a tagged installer, so save the current installer under a separate name before using their generated commands with the shared manager.
+
+### Changed
+
+- Resolve the v0.22.0 shared relay manager from its release manifest and install by verified SHA-256 digest. Existing shared installations retain their recorded image digest and ID when a relay is reapplied.
+- Before the manifest is published, commands from panels v0.21.2–v0.21.5 can install a free ID as a legacy relay on a host without a manager or its metadata. This requires a direct HTTP 404 from GitHub. Other download errors and invalid manifests stop installation.
+- UDP relay checks passed on Ubuntu 24.04 and 26.04 LTS x86_64 with Docker Compose v2. The shared manager requires SELinux permissive or disabled; the installer rejects shared relay apply and migration apply when SELinux is enforcing. Legacy relay runtime mounts retain the `:Z` label where SELinux is present. CentOS Stream 9 ARM64 checks covered legacy UDP forwarding and the mount label only; the AWG health check did not pass.
+
+### Upgrading
+
+- Keep existing legacy relays running while preparing the shared manager. For each relay, run `relay migrate` first without `--apply`, review the plan and public port, then apply with the returned plan hash. Migration can briefly interrupt forwarding for that ID. Verify its AWG handshake and client traffic afterward. To return a migrated ID to legacy, use `relay migrate --to legacy` with its own dry-run plan; manager rollback restores a retained compatible previous image. Do not treat these procedures as complete acceptance of every host configuration.
+
 ## v0.21.5 - 2026-12-19
 
 ### Security

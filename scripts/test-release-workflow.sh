@@ -71,10 +71,73 @@ require_line 'git merge-base --is-ancestor HEAD refs/remotes/origin/master$' "$t
 require_line '^    needs: image$' "$release" 'GitHub Release follows the image'
 require_line '^  group: docker-' "$(cat "$docker_workflow")" 'reusable workflow has separate concurrency'
 if grep -Eq '^    if:|packages: write|contents: write' <<<"$validate"$'\n'"$relay_compatibility" ||
-   grep -Eq 'build-push-action|docker (build|buildx)' <<<"$relay_compatibility"$'\n'"$publish"; then
+   grep -Eq 'build-push-action|docker (build([[:space:]]|$)|buildx[[:space:]]+build([[:space:]]|$))' <<<"$relay_compatibility"$'\n'"$publish"; then
   echo 'FAIL release workflow: validation is conditional or privileged, or publication rebuilds the image' >&2
+  exit 1
+fi
+
+require_line 'docker buildx imagetools inspect --format .*"\$version_ref"' "$publish" 'recheck the exact remote version tag digest'
+require_line '\$remote_digest.*\$existing_ref' "$publish" 'refuse a remote version digest that differs from the release manifest'
+digest_check_line=$(grep -nF 'docker buildx imagetools inspect --format' <<<"$publish" | cut -d: -f1)
+push_line=$(grep -nF 'docker image push' <<<"$publish" | head -n1 | cut -d: -f1)
+if [[ -z "$digest_check_line" || -z "$push_line" || "$digest_check_line" -ge "$push_line" ]]; then
+  echo 'FAIL release workflow: remote digest must be checked before any image tag push' >&2
   exit 1
 fi
 
 echo "OK   release workflow extracts notes for $tag"
 echo 'OK   release workflow gates passed'
+
+require_line '^      release_digest: \$\{\{ steps.push.outputs.release_digest \}\}$' "$publish" 'publish passes the exact registry digest'
+require_line '^        value: \$\{\{ jobs.publish.outputs.release_digest \}\}$' "$(cat "$docker_workflow")" 'reusable workflow exports digest'
+require_line 'docker image inspect .*"\$reference".*"\$IMAGE_ID"' "$publish" 'verify pushed digest against tested image ID'
+require_line '^          DIGEST: \$\{\{ needs.image.outputs.release_digest \}\}$' "$release" 'release takes the verified digest'
+require_line 'asset=relay-manager-linux-amd64.json' "$release" 'publish the manager manifest'
+
+# Exercise the release step against a file-backed GH fixture. No network or
+# credentials are required. A second release with a different digest must fail
+# before the release or attachment can be modified.
+(
+  fixture="$(mktemp -d)"
+  trap 'rm -rf -- "$fixture"' EXIT
+  cd "$fixture"
+  awk '/^      - name: Create or update release$/ {found=1}
+    found && /^        run: \|/ {run=1; next}
+    run && /^          / {print substr($0,11); next}
+    run {exit}' "$release_workflow" > publish.sh
+  [[ -s publish.sh ]]
+  export TAG=v0.22.0 GITHUB_REPOSITORY=astronaut808/awg-forge
+  DIGEST="sha256:$(printf '%064d' 1)"
+  export DIGEST
+  gh() {
+    [[ "$1" == release ]] || return 1
+    case "$2" in
+      view)
+        [[ -f created ]] || return 1
+        if [[ "$*" == *--json* && -f published ]]; then printf '%s\n' relay-manager-linux-amd64.json; fi
+        ;;
+      create|upload)
+        [[ ! -e published ]] || return 1
+        touch created
+        cp -- "${!#}" published
+        printf '%s\n' "$2" >> operations
+        ;;
+      download) cp -- published "${!#}" ;;
+      edit) printf '%s\n' "$2" >>operations ;;
+      *) return 1 ;;
+    esac
+  }
+  export -f gh
+  bash publish.sh
+  jq -e --arg image "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" \
+    '.schema == 1 and .version == "v0.22.0" and .image == $image' published >/dev/null
+  bash publish.sh
+  [[ "$(cat operations)" == $'create\nedit' ]]
+  if DIGEST="sha256:$(printf '%064d' 2)" bash publish.sh 2>failure; then exit 1; fi
+  grep -Fq 'Refusing to replace release manifest' failure
+  [[ "$(cat operations)" == $'create\nedit' ]]
+  rm -- published
+  bash publish.sh
+  [[ "$(cat operations)" == $'create\nedit\nupload\nedit' ]]
+)
+printf '%s\n' 'OK   release manifest idempotency and digest drift gates passed'

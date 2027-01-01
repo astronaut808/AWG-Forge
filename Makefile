@@ -7,7 +7,7 @@ ACTIONLINT_VERSION ?= v1.7.12
 NPM ?= npm
 
 .PHONY: test test-race test-shell vet build lint-go lint-js lint-shell lint-docker lint-actions lint-actions-security quality ui-build ui-check ui-test api-contract ci vuln-check security security-fast docker-smoke docker-runtime-smoke docker-relay-smoke updates updates-local updates-docker update-amneziawg-refs docker-build docker-up docker-down
-.PHONY: mod-check vuln-check-app vuln-check-runtime
+.PHONY: mod-check vuln-check-app vuln-check-runtime docker-relay-manager-smoke
 
 test:
 	go test ./...
@@ -28,6 +28,7 @@ test-shell:
 	for script in install.sh uninstall.sh scripts/*.sh; do bash -n "$$script" || exit; done
 	bash scripts/test-install.sh
 	$(call check-shell-suite,scripts/test-install-dependencies.sh,OK   dependency bootstrap scenarios passed)
+	$(call check-shell-suite,scripts/test-relay-manager-installer.sh,RELAY_MANAGER_INSTALLER_UPGRADE_RECOVERY_OK)
 	$(call check-shell-suite,scripts/test-upgrade.sh,OK   upgrade regressions passed)
 	bash scripts/test-uninstall.sh
 	bash scripts/test-release-workflow.sh
@@ -109,6 +110,13 @@ docker-runtime-smoke:
 docker-relay-smoke:
 	IMAGE=$(IMAGE) bash scripts/test-docker-relay-awg.sh
 	IMAGE=$(IMAGE) bash scripts/test-docker-relay.sh
+
+# Host-network integration in a dedicated Linux VM only. Preload the candidate
+# manager and the pinned legacy image used by test-docker-relay-fence.sh.
+docker-relay-manager-smoke:
+	@test "$(RELAY_DISPOSABLE_HOST)" = 1 || { echo "Requires RELAY_DISPOSABLE_HOST=1 in a dedicated Linux VM" >&2; exit 1; }
+	bash scripts/test-docker-relay-fence.sh
+	IMAGE="$(IMAGE)" bash scripts/test-docker-relay-manager.sh --disposable-host
 
 updates: updates-local
 

@@ -1,10 +1,11 @@
-import { Textarea, TextInput } from "@mantine/core";
+import { Checkbox, Radio, Textarea, TextInput } from "@mantine/core";
 import { useEffect, useId, useRef, useState } from "react";
 import * as api from "./api";
 import { useI18n } from "./context";
+import { actionErrorMessage } from "./errors";
 import { field } from "./form-values";
 import { Icon } from "./icons";
-import { Badge, ConfirmAction, Dialog, Form } from "./shared";
+import { Badge, ButtonContent, Dialog, Form } from "./shared";
 import type { Relay, RelayHealth, RelaySettings, Tunnel } from "./types";
 import { Button } from "./ui";
 import type { RunAction } from "./ui-types";
@@ -71,8 +72,7 @@ export function TunnelRelays({ tunnel, serverHost, runAction }: { tunnel: Tunnel
       })} />}
     {dialog?.kind === "install" && installationRelay && <RelayInstallation tunnelID={tunnel.id} relay={installationRelay} listenPort={tunnel.listen_port}
       returnFocusTo={created ? addButton() : undefined} close={close} />}
-    {dialog?.kind === "delete" && <ConfirmAction
-      title={m.relays.deleteTitle} description={m.relays.deleteConfirm(dialog.relay.name)} submit={m.common.delete} onClose={close} danger
+    {dialog?.kind === "delete" && <RelayRemoval relay={dialog.relay} onClose={close}
       onConfirm={async () => {
         try {
           await runAction(m.relays.deleted, async () => {
@@ -86,6 +86,61 @@ export function TunnelRelays({ tunnel, serverHost, runAction }: { tunnel: Tunnel
       }}
     />}
   </section>;
+}
+
+function RelayRemoval({ relay, onClose, onConfirm }: { relay: Relay; onClose: () => void; onConfirm: () => Promise<void> }) {
+  const { m } = useI18n();
+  const [outcome, setOutcome] = useState("");
+  const [output, setOutput] = useState("");
+  const [exitZero, setExitZero] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const line = output.trim();
+  const verified = `RELAY_REMOVED id=${relay.id} cleanup=verified mode=`;
+  const matchingRemoval = line === verified + "online" || line === verified + "offline";
+  const confirmed = outcome === "never-installed" || (outcome === "removed" && matchingRemoval && exitZero);
+  return <Dialog title={m.relays.deleteTitle} onClose={() => { if (!busy) onClose(); }}>
+    <form className="stack" onSubmit={async (event) => {
+      event.preventDefault();
+      if (busy || !confirmed) return;
+      setBusy(true);
+      setError("");
+      try {
+        await onConfirm();
+        onClose();
+      } catch (err) {
+        setError(actionErrorMessage(err, m));
+      } finally {
+        setBusy(false);
+      }
+    }}>
+      <p>{m.relays.deleteConfirm(relay.name)}</p>
+      <div className="form-control">
+        <Radio.Group label={m.relays.deleteOutcome} value={outcome} onChange={(value) => {
+          setOutcome(value);
+          setOutput("");
+          setExitZero(false);
+          setError("");
+        }}>
+          <Radio label={m.relays.deleteRemoved} value="removed" disabled={busy} data-autofocus />
+          <Radio label={m.relays.deleteNeverInstalled} value="never-installed" disabled={busy} />
+        </Radio.Group>
+      </div>
+      {outcome === "removed" && <>
+        <TextInput className="form-control" label={m.relays.deleteOutput} description={m.relays.deleteOutputHint(relay.id)}
+          value={output} onChange={(event) => setOutput(event.currentTarget.value)}
+          error={line && !matchingRemoval ? m.relays.deleteInvalidOutput : undefined}
+          autoCapitalize="off" autoComplete="off" spellCheck={false} disabled={busy} />
+        <Checkbox className="form-control" label={m.relays.deleteExitZero} checked={exitZero}
+          onChange={(event) => setExitZero(event.currentTarget.checked)} disabled={busy} />
+      </>}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <div className="form-actions">
+        <Button className="button" onClick={onClose} disabled={busy}>{m.common.close}</Button>
+        <Button className="button danger" type="submit" disabled={busy || !confirmed}><ButtonContent busy={busy}>{m.common.delete}</ButtonContent></Button>
+      </div>
+    </form>
+  </Dialog>;
 }
 
 function RelayRow({ relay, health, listenPort, assigned, open }: { relay: Relay; health?: RelayHealth; listenPort: number; assigned: boolean; open: (kind: "edit" | "install" | "delete") => void }) {

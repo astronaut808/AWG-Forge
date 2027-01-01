@@ -134,7 +134,7 @@ run_case() (
   local actual=success
   if [[ "$scenario" == relay-* ]]; then
     uname() { if [[ "$1" == -s ]]; then printf 'Linux\n'; else printf 'x86_64\n'; fi; }
-    local -a args=(--id 0123456789abcdef --version v1.2.3 --listen-port 40124 --target exit.example.test:40123)
+    local -a args=(--id 0123456789abcdef --version v0.21.5 --listen-port 40124 --target exit.example.test:40123)
     case "$scenario" in
       relay-invalid) args[5]=65536 ;;
       relay-status|relay-remove) args=("${scenario#relay-}" --id 0123456789abcdef) ;;

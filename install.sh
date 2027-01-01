@@ -162,6 +162,7 @@ missing_host_packages() {
     have ip || { if [[ "$PACKAGE_FAMILY" == rpm ]]; then printf '%s\n' iproute; else printf '%s\n' iproute2; fi; }
     have flock || printf '%s\n' util-linux
     have jq || printf '%s\n' jq
+    have iptables-save || printf '%s\n' iptables
     return 0
   fi
   if [[ "$mode" == upgrade ]]; then
@@ -2005,37 +2006,1435 @@ relay_check_local_awg_ports() {
   done
 }
 
+# Resolve the exact official release once. Persist its registry digest and
+# platform image ID before using it. Existing installations never follow tags.
+RELAY_MANAGER_VERSION=v0.22.0
+RELAY_IMAGE_REPO=ghcr.io/astronaut808/awg-forge
+RELAY_MANAGER_IMAGE_REPO="$RELAY_IMAGE_REPO"
+RELAY_MANAGER_PROJECT=awg-forge-relay-manager
+RELAY_MANAGER_STORE=/var/lib/awg-forge-relay-manager
+RELAY_MANAGER_HOST=/var/lib/awg-forge-relay-host
+
+relay_supported_panel() {
+  [[ "$1" =~ ^v0\.21\.[0-5]$ || "$1" == "$RELAY_MANAGER_VERSION" ]]
+}
+
+relay_private_file() {
+  [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%a:%h' "$1")" == 0:600:1 ]]
+}
+
+relay_private_dir() {
+  [[ -d "$1" && ! -L "$1" && "$(stat -c '%u:%a' "$1")" == 0:700 ]]
+}
+
+relay_known_path() {
+  [[ -e "$1" || -L "$1" ]]
+}
+
+relay_atomic_write() {
+  local file="$1" tmp
+  tmp="$(mktemp "${file%/*}/.write.XXXXXX")" || return 1
+  if ! cat >"$tmp" || ! sync -- "$tmp" || ! mv -fT -- "$tmp" "$file"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  sync -- "${file%/*}"
+}
+
+relay_project_id() {
+  local ids
+  ids="$(timeout 10 docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$1")" || return 1
+  [[ -z "$ids" || "$ids" =~ ^[0-9a-f]{64}$ ]] || { fail "ambiguous Docker project $1"; return 1; }
+  printf '%s' "$ids"
+}
+
+relay_project_absent() {
+  local container
+  container="$(relay_project_id "$1")" && [[ -z "$container" ]]
+}
+
+relay_guard_valid() {
+  local contents
+  relay_private_dir "$1" && relay_private_dir "$1/compose.next.yaml" &&
+    contents="$(find "$1/compose.next.yaml" -mindepth 1 -maxdepth 1 -print -quit)" && [[ -z "$contents" ]]
+}
+
+relay_guard_create() {
+  local dir="$relay_root/$1"
+  if ! relay_known_path "$dir"; then
+    mkdir -m 700 -- "$dir" && sync -- "$relay_root" || return 1
+  fi
+  relay_private_dir "$dir" || return 1
+  if ! relay_known_path "$dir/compose.next.yaml"; then
+    mkdir -m 700 -- "$dir/compose.next.yaml" && sync -- "$dir" || return 1
+  fi
+  relay_guard_valid "$dir"
+}
+
+relay_host_paths() {
+  local path
+  for path in "$manager_dir" "$manager_store" "$manager_owner"; do
+    if relay_known_path "$path"; then
+      relay_private_dir "$path" || { fail "unsafe relay directory $path"; return 1; }
+    fi
+  done
+  for path in "$manager_install" "$manager_compose" "$manager_upgrade" "$manager_store/state.json"; do
+    if relay_known_path "$path"; then
+      relay_private_file "$path" || { fail "unsafe relay file $path"; return 1; }
+    fi
+  done
+}
+
+relay_owner() {
+  local id="$1" path="$relay_root/$1" owner="$manager_owner/$1.json" token container=""
+  if [[ "$docker_available" == true ]]; then
+    container="$(relay_project_id "awg-forge-relay-$id")" || return 1
+  fi
+  if relay_known_path "$owner"; then
+    relay_private_file "$owner" || return 1
+    token="$(jq -er --arg id "$id" 'select(.id == $id) | .token | select(test("^[a-f0-9]{16}$"))' "$owner")" || return 1
+    if ! relay_private_file "$manager_owner/$token.token" ||
+      [[ "$(cat -- "$manager_owner/$token.token")" != "$id" ]] ||
+      ! relay_guard_valid "$path" || ! relay_guard_valid "$relay_root/$token" ||
+      relay_known_path "$path/compose.yaml" || relay_known_path "$relay_root/$token/compose.yaml" ||
+      relay_known_path "$relay_root/$token/runtime" || [[ -n "$container" ]]; then
+      printf '%s' recovery
+      return
+    fi
+    if [[ "$docker_available" == true ]]; then
+      container="$(relay_project_id "awg-forge-relay-$token")" || return 1
+      if [[ -n "$container" ]]; then printf '%s' recovery; return; fi
+    fi
+    local state
+    state="$(relay_disk_state)" || return 1
+    if jq -e --arg id "$id" --arg token "$token" '
+      (.entries[$id] // .tombstones[$id]) as $entry |
+      if $entry != null then $entry.token == $token
+      else any(.transactions[]; .id == $id and .next.token == $token) end
+    ' <<<"$state" >/dev/null; then
+      printf '%s' shared
+    else
+      printf '%s' recovery
+    fi
+    return
+  fi
+  if relay_known_path "$manager_owner/$id.token"; then
+    printf '%s' token
+    return
+  fi
+  if ! relay_known_path "$path"; then
+    [[ -z "$container" ]] || { printf '%s' recovery; return; }
+    printf '%s' free
+    return
+  fi
+  if relay_private_dir "$path" && { [[ -f "$path/compose.yaml" && ! -L "$path/compose.yaml" ]] ||
+      [[ -f "$path/compose.next.yaml" && ! -L "$path/compose.next.yaml" ]]; }; then
+    printf '%s' legacy
+  else
+    printf '%s' recovery
+  fi
+}
+
+relay_legacy_token_free() {
+  local id="$1" rules
+  [[ "$(relay_owner "$id")" == free ]] || return 1
+  rules="$(timeout 6 iptables-save)" || return 1
+  [[ "$rules" != *"awg-forge-relay-$id-"* ]]
+}
+
+relay_random_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+relay_hash() { sha256sum | cut -d ' ' -f 1; }
+
+relay_new_token() {
+  local token n
+  for ((n=0; n<16; n++)); do
+    token="$(relay_random_hex 8)" || return 1
+    [[ "$token" =~ ^[0-9a-f]{16}$ && "$token" != "$relay_id" ]] || continue
+    if relay_legacy_token_free "$token"; then
+      printf '%s' "$token"
+      return
+    fi
+  done
+  return 1
+}
+
+relay_manager_manifest() {
+  local version="$1" response manifest digest
+  [[ "$version" == "$RELAY_MANAGER_VERSION" ]] || return 1
+  response="$(curl -q -sSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 \
+    --write-out '\n%{http_code}:%{num_redirects}' \
+    --max-filesize 4096 "https://github.com/astronaut808/awg-forge/releases/download/$version/relay-manager-linux-amd64.json")" || return 1
+  # Only a direct GitHub 404 can mean the release has yet to be published.
+  [[ "$response" == *$'\n'* ]] || return 1
+  case "${response##*$'\n'}" in
+    404:0) return 2 ;;
+    200:*) manifest="${response%$'\n'*}" ;;
+    *) return 1 ;;
+  esac
+  digest="$(jq -ers --arg version "$version" --arg repo "$RELAY_MANAGER_IMAGE_REPO" '
+    select(length == 1) | .[0] | select(.schema == 1 and .version == $version) |
+    .image | select(startswith($repo + "@sha256:") and test("@sha256:[a-f0-9]{64}$"))
+  ' <<<"$manifest")" || return 1
+  [[ "$digest" == "$RELAY_MANAGER_IMAGE_REPO"@sha256:* && "$digest" =~ @sha256:[a-f0-9]{64}$ ]] || return 1
+  printf '%s' "$digest"
+}
+
+relay_manager_resolve() {
+  local version="$1" digest inspect image_id status=0
+  [[ "$version" == "$RELAY_MANAGER_VERSION" ]] || { fail "unsupported relay manager release $version"; return 1; }
+  digest="$(relay_manager_manifest "$version")" || status=$?
+  if (( status != 0 )); then
+    if (( status == 2 )); then
+      warn "official relay manager release manifest $version returned HTTP 404" >&2
+      return 2
+    fi
+    fail "official relay manager release manifest $version is unavailable or invalid"
+    return 1
+  fi
+  if ! timeout 110 docker pull --platform linux/amd64 "$digest" >&2; then
+    fail "official relay manager image $digest is unavailable"
+    return 1
+  fi
+  inspect="$(docker image inspect "$digest")" || return 1
+  image_id="$(jq -er --arg digest "$digest" '
+    .[0] | select(.Os == "linux" and .Architecture == "amd64" and (.RepoDigests | index($digest))) |
+    .Id | select(test("^sha256:[a-f0-9]{64}$"))
+  ' <<<"$inspect")" || return 1
+  relay_manager_probe "$digest" || return 1
+  jq -cn --arg version "$version" --arg digest "$digest" --arg image_id "$image_id" \
+    '{version:$version,digest:$digest,image_id:$image_id}' || return 1
+}
+
+relay_manager_probe() {
+  local capabilities
+  capabilities="$(timeout 20 docker run --rm --pull never --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges "$1" relay-manager version)" || return 1
+  jq -e '.v == 1 and .schema == 1 and .code == "OK"' <<<"$capabilities" >/dev/null
+}
+
+relay_manager_installation() {
+  local installation
+  relay_private_file "$manager_install" || return 1
+  installation="$(jq -ce --arg repo "$RELAY_MANAGER_IMAGE_REPO" '
+    select(.digest | startswith($repo + "@sha256:") and test("@sha256:[a-f0-9]{64}$")) |
+    select(.image_id | test("^sha256:[a-f0-9]{64}$")) |
+    select(.identity | test("^[a-f0-9]{32}$")) |
+    select(.version | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))
+  ' "$manager_install")" || return 1
+  printf '%s' "$installation"
+}
+
+relay_manager_write_compose() {
+  local installation="$1" staged="${2:-false}" digest identity label staged_arg=""
+  digest="$(jq -er '.digest' <<<"$installation")" || return 1
+  identity="$(jq -er '.identity' <<<"$installation")" || return 1
+  label="$(selinux_volume_suffix)" || return 1
+  [[ "$staged" == false ]] || staged_arg=', "--staged"'
+  cat <<YAML
+services:
+  relay:
+    image: $digest
+    pull_policy: never
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /run
+      - /etc/awg-forge
+    volumes:
+      - $manager_store:$RELAY_MANAGER_STORE$label
+      - $relay_root:$RELAY_MANAGER_HOST:ro
+    labels:
+      io.awg-forge.relay-installation: "$identity"
+    command: ["relay-manager", "serve", "--image", "$digest"$staged_arg]
+    healthcheck:
+      test: ["CMD", "awg-forge", "relay-manager", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    logging:
+      driver: local
+YAML
+}
+
+relay_manager_inspect() {
+  local container="$1" file="$2" installation="$3" hash inspected
+  [[ "$container" =~ ^[a-f0-9]{64}$ ]] || return 1
+  hash="$(timeout 10 docker compose --project-name "$RELAY_MANAGER_PROJECT" --project-directory "$manager_dir" \
+    -f "$file" config --hash relay)" || return 1
+  hash="${hash#relay }"
+  [[ "$hash" =~ ^[a-f0-9]{64}$ ]] || return 1
+  inspected="$(timeout 10 docker inspect --type container "$container")" || return 1
+  jq -ce --arg container "$container" --arg hash "$hash" --arg project "$RELAY_MANAGER_PROJECT" \
+    --arg dir "$manager_dir" --arg file "$file" --arg store "$manager_store" --arg root "$relay_root" \
+    --arg store_dest "$RELAY_MANAGER_STORE" --arg root_dest "$RELAY_MANAGER_HOST" \
+    --argjson install "$installation" '
+      .[0] | select(.Id == $container and .Image == $install.image_id and .Config.Image == $install.digest) |
+      select(.HostConfig.NetworkMode == "host" and .HostConfig.ReadonlyRootfs and (.HostConfig.Privileged | not)) |
+      select(.Config.Labels | .["com.docker.compose.project"] == $project and
+        .["com.docker.compose.service"] == "relay" and (.["com.docker.compose.oneoff"] | ascii_downcase) == "false" and
+        .["com.docker.compose.project.working_dir"] == $dir and .["com.docker.compose.project.config_files"] == $file and
+        .["com.docker.compose.config-hash"] == $hash and .["io.awg-forge.relay-installation"] == $install.identity) |
+      select(.Mounts | length == 2 and
+        any(.[]; .Type == "bind" and .Source == $store and .Destination == $store_dest and .RW) and
+        any(.[]; .Type == "bind" and .Source == $root and .Destination == $root_dest and (.RW | not)))
+  ' <<<"$inspected"
+}
+
+relay_manager_online() {
+  local request="$1" container inspect
+  container="$(relay_project_id "$RELAY_MANAGER_PROJECT")" && [[ -n "$container" ]] || return 1
+  inspect="$(relay_manager_inspect "$container" "$manager_compose" "$manager_metadata")" || return 1
+  jq -e '.State.Running and (.State.Paused | not) and (.State.Restarting | not)' <<<"$inspect" >/dev/null || return 1
+  timeout 25 docker compose --project-name "$RELAY_MANAGER_PROJECT" --project-directory "$manager_dir" \
+    -f "$manager_compose" exec -T relay awg-forge relay-manager rpc <<<"$request"
+}
+
+relay_manager_offline() {
+  local request="$1" image_id label
+  image_id="$(jq -er '.image_id' <<<"$manager_metadata")" || return 1
+  label="$(selinux_volume_suffix)" || return 1
+  timeout 30 docker run --rm -i --pull never --network host --read-only --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges --tmpfs /run --tmpfs /etc/awg-forge \
+    --volume "$manager_store:$RELAY_MANAGER_STORE$label" \
+    --volume "$relay_root:$RELAY_MANAGER_HOST:ro" "$image_id" relay-manager offline <<<"$request"
+}
+
+relay_manager_call() {
+  local request="$1" response status=0
+  if [[ "$manager_mode" == offline ]]; then
+    response="$(relay_manager_offline "$request")" || status=$?
+  else
+    response="$(relay_manager_online "$request")" || status=$?
+  fi
+  if [[ "$status" == 0 ]] && jq -e '.code == "OK"' <<<"$response" >/dev/null; then
+    printf '%s' "$response"
+    return
+  fi
+  if ! jq -er '.code // empty' <<<"$response" >&2; then
+    fail "relay manager request failed"
+  fi
+  return 1
+}
+
+relay_manager_wait() {
+  local n
+  for ((n=0; n<20; n++)); do
+    if relay_manager_online '{"v":1,"op":"health"}' >/dev/null 2>&1; then
+      return
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+relay_manager_ensure_image() {
+  local digest image_id
+  digest="$(jq -er '.digest' <<<"$1")" &&
+    image_id="$(jq -er '.image_id' <<<"$1")" || return 1
+  [[ "$digest" == "$RELAY_MANAGER_IMAGE_REPO"@sha256:* && "$digest" =~ @sha256:[a-f0-9]{64}$ &&
+    "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  if ! docker image inspect "$digest" >/dev/null 2>&1; then
+    # A tag move or image GC can drop the local manifest reference. Pull
+    # only the already recorded digest and verify the original image ID.
+    timeout 110 docker pull --platform linux/amd64 "$digest" >&2 || return 1
+  fi
+  [[ "$(docker image inspect --format '{{.Id}}' "$digest")" == "$image_id" ]] || return 1
+}
+
+relay_manager_start() {
+  local container inspect
+  relay_manager_ensure_image "$manager_metadata" || return 1
+  relay_private_file "$manager_compose" || return 1
+  if ! relay_manager_write_compose "$manager_metadata" | cmp -s - "$manager_compose" &&
+    ! relay_manager_write_compose "$manager_metadata" true | cmp -s - "$manager_compose"; then
+    fail "unexpected relay manager Compose configuration"
+    return 1
+  fi
+  container="$(relay_project_id "$RELAY_MANAGER_PROJECT")" || return 1
+  if [[ -n "$container" ]]; then
+    inspect="$(relay_manager_inspect "$container" "$manager_compose" "$manager_metadata")" || return 1
+    if jq -e '.State.Status == "exited" or .State.Status == "created"' <<<"$inspect" >/dev/null; then
+      timeout 10 docker update --restart=unless-stopped "$container" >/dev/null &&
+        timeout 20 docker start "$container" >/dev/null || return 1
+    fi
+  else
+    timeout 45 docker compose --project-name "$RELAY_MANAGER_PROJECT" --project-directory "$manager_dir" \
+      -f "$manager_compose" up -d --no-deps --pull never --no-recreate relay >&2 || return 1
+  fi
+  relay_manager_wait
+}
+
+relay_manager_bootstrap() {
+  local identity result existing status=0
+  if have getenforce && [[ "$(getenforce)" == Enforcing ]]; then
+    fail "shared relay requires a host with SELinux permissive or disabled"
+    return 1
+  fi
+  if relay_known_path "$manager_install"; then
+    manager_metadata="$(relay_manager_installation)" || return 1
+  else
+    existing="$(relay_project_id "$RELAY_MANAGER_PROJECT")" || return 1
+    [[ -z "$existing" && ! -e "$manager_store/state.json" && ! -e "$manager_compose" ]] || return 1
+    result="$(relay_manager_resolve "$RELAY_MANAGER_VERSION")" || status=$?
+    if (( status != 0 )); then
+      if (( status == 2 )) && ! relay_known_path "$manager_dir"; then return 2; fi
+      return 1
+    fi
+    identity="$(relay_random_hex 16)" || return 1
+    manager_metadata="$(jq -ce --arg identity "$identity" '. + {identity:$identity}' <<<"$result")" || return 1
+    mkdir -p -- "$manager_dir" "$manager_store" "$manager_owner" && sync -- "$relay_root" "$manager_dir" || return 1
+    relay_atomic_write "$manager_install" <<<"$manager_metadata" || return 1
+  fi
+  if ! relay_known_path "$manager_compose"; then
+    relay_manager_write_compose "$manager_metadata" | relay_atomic_write "$manager_compose" || return 1
+  fi
+  relay_manager_start || return 1
+}
+
+relay_disk_state() {
+  local file="$manager_store/state.json"
+  if ! relay_known_path "$file"; then
+    printf '%s' '{"schema":1,"revision":0,"entries":{},"tombstones":{},"transactions":{}}'
+    return
+  fi
+  relay_private_file "$file" &&
+    jq -ce 'select(.schema == 1 and (.revision | type) == "number" and (.entries | type) == "object" and
+      (.tombstones | type) == "object" and (.transactions | type) == "object")' "$file"
+}
+
+relay_manager_mode() {
+  local container inspect
+  manager_metadata="$(relay_manager_installation)" || return 1
+  container="$(relay_project_id "$RELAY_MANAGER_PROJECT")" || return 1
+  manager_mode=offline
+  [[ -n "$container" ]] || return 0
+  inspect="$(relay_manager_inspect "$container" "$manager_compose" "$manager_metadata")" || return 1
+  if jq -e '.State.Running and (.State.Paused | not) and (.State.Restarting | not)' <<<"$inspect" >/dev/null; then
+    manager_mode=online
+  elif ! jq -e '(.State.Status == "exited" or .State.Status == "created") and .State.Pid == 0' <<<"$inspect" >/dev/null; then
+    return 1
+  elif [[ "$1" == mutate ]]; then
+    timeout 10 docker update --restart=no "$container" >/dev/null || return 1
+    inspect="$(relay_manager_inspect "$container" "$manager_compose" "$manager_metadata")" || return 1
+    jq -e '(.State.Status == "exited" or .State.Status == "created") and .State.Pid == 0 and
+      .HostConfig.RestartPolicy.Name == "no"' <<<"$inspect" >/dev/null || return 1
+  fi
+}
+
+relay_read_request() {
+  jq -cn --arg op "$1" --arg id "${2:-}" '{v:1,op:$op} + (if $id == "" then {} else {id:$id} end)'
+}
+
+relay_manager_shutdown() {
+  local container="$1" inspect
+  [[ "$(relay_project_id "$RELAY_MANAGER_PROJECT")" == "$container" ]] || return 1
+  inspect="$(relay_manager_inspect "$container" "$manager_compose" "$manager_metadata")" || return 1
+  timeout 10 docker update --restart=no "$container" >/dev/null || return 1
+  inspect="$(relay_manager_inspect "$container" "$manager_compose" "$manager_metadata")" || return 1
+  jq -e '.HostConfig.RestartPolicy.Name == "no"' <<<"$inspect" >/dev/null || return 1
+  if jq -e '.State.Running and (.State.Paused | not)' <<<"$inspect" >/dev/null; then
+    timeout 22 docker stop --time 15 "$container" >/dev/null || return 1
+  fi
+  inspect="$(relay_manager_inspect "$container" "$manager_compose" "$manager_metadata")" || return 1
+  jq -e '(.State.Status == "exited" or .State.Status == "created") and .State.Pid == 0 and
+    .HostConfig.RestartPolicy.Name == "no"' <<<"$inspect" >/dev/null || return 1
+  timeout 10 docker rm "$container" >/dev/null
+}
+
+relay_last_cleanup() {
+  local state container
+  state="$(relay_disk_state)" || return 1
+  jq -e '(.entries | length) == 0 and
+    all(.transactions[]; (.step // "") == "" and (.phase == "COMMITTED" or .phase == "ROLLED_BACK"))' <<<"$state" >/dev/null || return 0
+  container="$(relay_project_id "$RELAY_MANAGER_PROJECT")" || return 1
+  if [[ -n "$container" ]]; then
+    relay_manager_shutdown "$container" || return 1
+  fi
+  rm -f -- "$manager_compose" && sync -- "$manager_dir"
+}
+
+relay_legacy_summary() {
+  local file="$1"
+  relay_private_file "$file" || return 1
+  # The legacy format writes a JSON string array for command. This extraction
+  # still works with a stopped Docker daemon and never prints other fields.
+  awk '/^    command: \[/ {sub(/^    command: /, ""); print}' "$file" |
+    jq -ce --arg id "$relay_id" '
+      select(type == "array" and length == 8 and .[0] == "relay" and .[1] == "serve" and .[2] == $id) |
+      select(.[3] | test("^[1-9][0-9]{0,4}$")) | select(.[4] | test("^[a-zA-Z0-9.-]+$")) |
+      select(.[5] | test("^[1-9][0-9]{0,4}$")) |
+      {id:$id,listen_port:(.[3]|tonumber),target:(.[4]+":"+.[5]),backend:"legacy"}
+    '
+}
+
+relay_list() {
+  local dir relay_id owner file state online='{}' legacy status legacy_dir relay_dir fallback=OFFLINE
+  if [[ "$docker_available" == false ]]; then
+    printf '%s\n' DOCKER_UNAVAILABLE
+    fallback=UNVERIFIED
+  fi
+  state="$(relay_disk_state)" || return 1
+  if [[ "$docker_available" == true ]] && relay_known_path "$manager_install"; then
+    if ! relay_manager_mode read; then
+      fallback=ERROR
+    elif [[ "$manager_mode" == online ]]; then
+      online="$(relay_manager_call '{"v":1,"op":"list"}')" || { online='{}'; fallback=ERROR; }
+    fi
+  fi
+  for dir in "$relay_root"/*; do
+    relay_id="${dir##*/}"
+    [[ "$relay_id" =~ ^[a-f0-9]{16}$ ]] || continue
+    owner="$(relay_owner "$relay_id")" || return 1
+    case "$owner" in
+      legacy)
+        relay_dir="$dir"
+        file="$dir/compose.yaml"
+        [[ -f "$file" ]] || file="$dir/compose.next.yaml"
+        legacy="$(relay_legacy_summary "$file")" || { printf '%s legacy ERROR\n' "$relay_id"; continue; }
+        status=OFFLINE
+        if [[ "$docker_available" == true ]]; then
+          legacy_dir="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+          if [[ -n "$legacy_dir" ]] && ! relay_legacy_identity "$file" "$legacy_dir"; then
+            status=ERROR
+          elif [[ -n "$legacy_dir" ]] &&
+            [[ "$(docker inspect --type container --format '{{.State.Running}} {{.State.Paused}}' "$legacy_dir")" == "true false" ]]; then
+            status=DEGRADED
+            if relay_runtime_action "$file" status >/dev/null 2>&1; then status=ACTIVE; fi
+          fi
+        else
+          status=UNVERIFIED
+        fi
+        jq -r --arg status "$status" '[.id,.backend,.listen_port,.target,$status] | @tsv' <<<"$legacy"
+        ;;
+      shared|recovery) ;;
+    esac
+  done
+  # The journal also contains registrations interrupted before either
+  # guard exists. Read the full state via stdin, not an execve argument.
+  printf '%s\n' "$state" "$online" | jq -sr --arg fallback "$fallback" '
+    .[0] as $disk | .[1] as $live |
+    [$disk.transactions[] | select((.step // "") != "" or
+      .phase == "RECOVERY_REQUIRED" or .phase == "PREPARED" or .phase == "APPLYING")] as $pending |
+    ($disk.entries + ([$pending[] | {key:.id,value:(.old // .next)}] | from_entries)) |
+    to_entries[] | .value as $entry |
+    [$entry.id,"shared",$entry.listen_port,$entry.target,
+      (if any($pending[]; .id == $entry.id) then "RECOVERY_REQUIRED"
+       else ([$live.entries[]? | select(.id == $entry.id) | .status][0] // $fallback) end)] | @tsv
+  '
+
+}
+
+relay_record_owner() {
+  local token="$1" tx="$2"
+  if relay_known_path "$manager_owner/$token.token"; then
+    relay_private_file "$manager_owner/$token.token" &&
+      [[ "$(cat -- "$manager_owner/$token.token")" == "$relay_id" ]] || return 1
+  fi
+  if relay_known_path "$manager_owner/$relay_id.json"; then
+    relay_private_file "$manager_owner/$relay_id.json" &&
+      jq -e --arg id "$relay_id" --arg token "$token" '.id == $id and .token == $token' \
+        "$manager_owner/$relay_id.json" >/dev/null || return 1
+  fi
+  jq -cn --arg id "$relay_id" --arg token "$token" --arg tx "$tx" '{id:$id,token:$token,tx:$tx}' |
+    relay_atomic_write "$manager_owner/$relay_id.json" &&
+    relay_atomic_write "$manager_owner/$token.token" <<<"$relay_id"
+}
+
+relay_commit_request() {
+  local op="$1" prepared="$2"
+  jq -ce --arg op "$op" --arg id "$relay_id" '
+    {v:1,op:$op,id:$id,tx:.tx,expected_revision:.revision,plan_hash:.plan_hash}
+  ' <<<"$prepared"
+}
+
+relay_shared_change() {
+  local operation="$1" state token tx request prepared result
+  state="$(relay_disk_state)" || return 1
+  tx="$(relay_random_hex 16)" || return 1
+  if relay_known_path "$manager_owner/$relay_id.json"; then
+    token="$(jq -er '.token' "$manager_owner/$relay_id.json")" || return 1
+  else
+    relay_legacy_token_free "$relay_id" || { fail "RECOVERY_REQUIRED id=$relay_id"; return 1; }
+    token="$(relay_new_token)" || return 1
+  fi
+  request="$(jq -cn --arg op "$operation" --arg id "$relay_id" --arg tx "$tx" --arg token "$token" \
+    --arg port "$listen_port" --arg target "$destination" --argjson revision "$(jq -er .revision <<<"$state")" '
+    {v:1,op:"prepare",action:$op,id:$id,tx:$tx,expected_revision:$revision} +
+    (if $op == "apply" then {token:$token,listen_port:($port|tonumber),target:$target} else {} end)
+  ')" || return 1
+  prepared="$(relay_manager_call "$request")" || return 1
+  if ! relay_known_path "$manager_owner/$relay_id.json"; then
+    # PREPARED is durable before reserving either legacy path.
+    relay_legacy_token_free "$relay_id" && relay_legacy_token_free "$token" &&
+      relay_record_owner "$token" "$tx" &&
+      relay_guard_create "$relay_id" && relay_guard_create "$token" || {
+      fail "RECOVERY_REQUIRED id=$relay_id"
+      return 1
+    }
+  fi
+  if ! jq -e '.committed' <<<"$prepared" >/dev/null; then
+    request="$(relay_commit_request "$operation" "$prepared")" || return 1
+    result="$(relay_manager_call "$request")" || return 1
+    jq -e '.committed' <<<"$result" >/dev/null || return 1
+  fi
+  if [[ "$operation" == remove ]]; then
+    relay_last_cleanup || return 1
+    printf 'RELAY_REMOVED id=%s cleanup=verified mode=%s\n' "$relay_id" "$manager_mode"
+  else
+    ok "relay $relay_id is active"
+  fi
+}
+
+relay_shared_dispatch() {
+  local request result
+  case "$action" in
+    apply)
+      relay_check_local_awg_ports "$listen_port" || return 1
+      relay_manager_bootstrap || return $?
+      relay_shared_change apply || return 1
+      ;;
+    status|diagnose)
+      if [[ "$docker_available" == false ]]; then
+        printf '%s\n' DOCKER_UNAVAILABLE
+        return 1
+      fi
+      relay_manager_mode read || return 1
+      if [[ "$manager_mode" == offline ]]; then
+        printf 'OFFLINE id=%s\n' "$relay_id"
+        return 1
+      fi
+      request="$(relay_read_request "$([[ "$action" == status && -z "$relay_id" ]] && printf health || printf '%s' "$action")" "$relay_id")" || return 1
+      result="$(relay_manager_call "$request")" || return 1
+      jq 'del(.entry.token,.entry.legacy,.nonce)' <<<"$result" || return 1
+      jq -e '(.entry.status // .phase) as $status |
+        $status != "ERROR" and $status != "RECOVERY_REQUIRED" and $status != "REMOVED"' <<<"$result" >/dev/null
+      ;;
+    remove|recover)
+      relay_manager_mode mutate || return 1
+      if [[ "$action" == remove ]]; then
+        relay_shared_change remove
+      else
+        request="$(relay_read_request recover "$relay_id")" || return 1
+        relay_manager_call "$request" >/dev/null
+      fi
+      ;;
+  esac
+}
+
+# Use the host unified hierarchy and the exact Docker PID and cgroup.
+relay_fence_path() {
+  local container="$1" pid="$2" relative path
+  [[ "$container" =~ ^[a-f0-9]{64}$ && "$pid" =~ ^[1-9][0-9]*$ ]] && (( pid > 1 )) || return 1
+  [[ "$(stat -f -c %T /sys/fs/cgroup)" == cgroup2fs &&
+    "$(readlink "/proc/$pid/ns/net")" == "$(readlink /proc/self/ns/net)" ]] || return 1
+  relative="$(cat "/proc/$pid/cgroup")" || return 1
+  case "$relative" in
+    "0::/docker/$container"|"0::/system.slice/docker-$container.scope") ;;
+    *) return 1 ;;
+  esac
+  path="/sys/fs/cgroup${relative#0::}"
+  [[ "$(realpath -e -- "$path")" == "$path" && -f "$path/cgroup.kill" && -w "$path/cgroup.kill" ]] || return 1
+  grep -Fxq -- "$pid" "$path/cgroup.procs" &&
+    grep -Fxq "nr_descendants 0" "$path/cgroup.stat" || return 1
+  printf '%s' "$path"
+}
+
+relay_legacy_inspect() {
+  local container="$1" hash="$2" image_id="$3" inspected
+  [[ "$container" =~ ^[a-f0-9]{64}$ && "$hash" =~ ^[a-f0-9]{64}$ ]] || return 1
+  inspected="$(timeout 8 docker inspect --type container "$container")" || return 1
+  jq -ce --arg container "$container" --arg hash "$hash" --arg image_id "$image_id" \
+    --arg project "awg-forge-relay-$relay_id" --arg dir "$relay_dir" '
+    .[0] | select(.Id == $container and .Image == $image_id) |
+    select(.HostConfig.NetworkMode == "host" and .HostConfig.ReadonlyRootfs and (.HostConfig.Privileged | not)) |
+    select(.Config.Labels | .["com.docker.compose.project"] == $project and
+      .["com.docker.compose.service"] == "relay" and (.["com.docker.compose.oneoff"] | ascii_downcase) == "false" and
+      .["com.docker.compose.config-hash"] == $hash and .["com.docker.compose.project.working_dir"] == $dir and
+      (.["com.docker.compose.project.config_files"] == ($dir+"/compose.yaml") or
+       .["com.docker.compose.project.config_files"] == ($dir+"/compose.next.yaml"))) |
+    select(.Mounts | length == 1 and
+      any(.[]; .Type == "bind" and .Source == ($dir+"/runtime") and .Destination == "/var/lib/awg-forge-relay" and .RW))
+  ' <<<"$inspected"
+}
+
+relay_legacy_identity() {
+  local file="$1" container="$2" hash image image_id inspect
+  relay_private_file "$file" || return 1
+  hash="$(relay_compose "$file" config --hash relay)" || return 1
+  image="$(relay_compose "$file" config --images relay)" || return 1
+  [[ "$image" == "$RELAY_IMAGE_REPO":0.21.[0-5] ]] || return 1
+  image_id="$(docker image inspect --format '{{.Id}}' "$image")" || return 1
+  inspect="$(relay_legacy_inspect "$container" "${hash#relay }" "$image_id")" || return 1
+  jq -e --arg image "$image" '.Config.Image == $image' <<<"$inspect" >/dev/null
+}
+
+relay_legacy_image_matches() {
+  local tag="$1" image_id="$2" resolved
+  [[ "$tag" == "$RELAY_IMAGE_REPO":0.21.[0-5] && "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  resolved="$(timeout 8 docker image inspect --format '{{.Id}}' "$tag")" || return 1
+  [[ "$resolved" == "$image_id" ]]
+}
+
+relay_legacy_backup_image_matches() {
+  local tag image_id
+  tag="$(jq -er '.image' <<<"$1")" && image_id="$(jq -er '.image_id' <<<"$1")" || return 1
+  relay_legacy_image_matches "$tag" "$image_id"
+}
+
+relay_legacy_plan() {
+  local rules source port reply dest extra route interface config hash inspect image_id image container mapping summary pid
+  if relay_known_path "$next"; then
+    [[ -d "$next" ]] && relay_guard_valid "$relay_dir" || { fail "LEGACY_UPDATE_PENDING id=$relay_id"; return 1; }
+  fi
+  relay_private_file "$current" || return 1
+  summary="$(relay_legacy_summary "$current")" || return 1
+  config="$(relay_compose "$current" config --format json)" || return 1
+  image="$(jq -er --arg repo "$RELAY_IMAGE_REPO" '.services.relay.image |
+    select(startswith($repo + ":") and test(":0[.]21[.][0-5]$"))' <<<"$config")" || return 1
+  hash="$(relay_compose "$current" config --hash relay)" || return 1
+  hash="${hash#relay }"
+  container="$(relay_project_id "awg-forge-relay-$relay_id")" && [[ -n "$container" ]] || return 1
+  inspect="$(timeout 8 docker inspect --type container "$container")" || return 1
+  image_id="$(jq -er '.[0].Image | select(test("^sha256:[a-f0-9]{64}$"))' <<<"$inspect")" || return 1
+  inspect="$(relay_legacy_inspect "$container" "$hash" "$image_id")" || return 1
+  jq -e --arg image "$image" '.Config.Image == $image and
+    .State.Running and (.State.Restarting | not) and (.State.Paused | not)' <<<"$inspect" >/dev/null || return 1
+  relay_legacy_image_matches "$image" "$image_id" || return 1
+  pid="$(jq -er '.State.Pid' <<<"$inspect")" || return 1
+  relay_fence_path "$container" "$pid" >/dev/null || return 1
+  relay_private_dir "$relay_dir/runtime" && relay_private_file "$relay_dir/runtime/mapping" &&
+    ! relay_known_path "$relay_dir/runtime/mapping.next" || return 1
+  read -r source port reply dest extra <"$relay_dir/runtime/mapping" || return 1
+  [[ -z "$extra" && "$source" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && "$reply" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ &&
+    "$port" =~ ^[1-9][0-9]{0,4}$ && "$dest" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+  [[ "$port" == "$(jq -r '.listen_port' <<<"$summary")" && "$(jq -r '.target' <<<"$summary")" == *":$dest" ]] || return 1
+  route="$(ip -4 route get "$reply")" || return 1
+  [[ "$(route_field "$route" src)" == "$source" && "$route" != local\ * ]] || return 1
+  interface="$(route_field "$route" dev)" || return 1
+  [[ "$interface" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$ ]] || return 1
+  rules="$(timeout 5 iptables-save | awk -v owner="awg-forge-relay-$relay_id-" 'index($0,owner)')" || return 1
+  [[ "$(wc -l <<<"$rules" | tr -d '[:space:]')" == 4 ]] || return 1
+  mapping="$(jq -cn --arg local_ip "$source" --arg target_ip "$reply" --arg interface "$interface" \
+    --argjson listen_port "$port" --argjson target_port "$dest" '{local_ip:$local_ip,target_ip:$target_ip,interface:$interface,
+      listen_port:$listen_port,target_port:$target_port}')" || return 1
+  jq -cS --arg image "$image" --arg image_id "$image_id" --arg container "$container" --arg hash "$hash" --arg rules "$rules" \
+    --argjson mapping "$mapping" --argjson inspect "$inspect" --rawfile compose "$current" '
+      . + {image:$image,image_id:$image_id,container_id:$container,config_hash:$hash,mapping:$mapping,
+        rules:$rules,compose:$compose,pid:$inspect.State.Pid,started:$inspect.State.StartedAt,
+        restart:$inspect.HostConfig.RestartPolicy}
+    ' <<<"$summary"
+}
+
+relay_legacy_record_inspect() {
+  local record="$1"
+  relay_legacy_inspect "$(jq -er '.container_id' <<<"$record")" \
+    "$(jq -er '.config_hash' <<<"$record")" "$(jq -er '.image_id' <<<"$record")"
+}
+
+relay_legacy_frozen() {
+  local record="$1" container pid inspect path
+  container="$(jq -er '.container_id' <<<"$record")" && pid="$(jq -er '.pid' <<<"$record")" || return 1
+  [[ "$(relay_project_id "awg-forge-relay-$relay_id")" == "$container" ]] || return 1
+  inspect="$(relay_legacy_record_inspect "$record")" || return 1
+  jq -e --argjson record "$record" '.State.Pid == $record.pid and .State.StartedAt == $record.started and
+    .State.Running and .State.Paused and .HostConfig.RestartPolicy.Name == "no"' <<<"$inspect" >/dev/null || return 1
+  path="$(relay_fence_path "$container" "$pid")" && grep -Fxq 'frozen 1' "$path/cgroup.events" || return 1
+  printf '%s' "$path"
+}
+
+relay_legacy_unpause() {
+  local record="$1" container restart inspect
+  container="$(jq -er '.container_id' <<<"$record")" || return 1
+  restart="$(jq -er '.restart | .Name + (if .Name == "on-failure" and .MaximumRetryCount > 0
+    then ":" + (.MaximumRetryCount|tostring) else "" end)' <<<"$record")" || return 1
+  inspect="$(relay_legacy_record_inspect "$record")" || return 1
+  jq -e --argjson record "$record" '.State.Pid == $record.pid and .State.StartedAt == $record.started and .State.Running' \
+    <<<"$inspect" >/dev/null || return 1
+  if jq -e '.State.Paused' <<<"$inspect" >/dev/null; then timeout 8 docker unpause "$container" >/dev/null || return 1; fi
+  timeout 8 docker update --restart="$restart" "$container" >/dev/null || return 1
+  inspect="$(relay_legacy_record_inspect "$record")" || return 1
+  jq -e --argjson record "$record" '.State.Pid == $record.pid and .State.StartedAt == $record.started and
+    .State.Running and (.State.Paused|not) and .HostConfig.RestartPolicy == $record.restart' <<<"$inspect" >/dev/null
+}
+
+relay_legacy_freeze() (
+  local record="$1" container inspect rules
+  container="$(jq -er '.container_id' <<<"$record")" || return 1
+  inspect="$(relay_legacy_record_inspect "$record")" || return 1
+  jq -e --argjson record "$record" '.State.Pid == $record.pid and .State.StartedAt == $record.started and
+    .State.Running and (.State.Paused|not) and .HostConfig.RestartPolicy == $record.restart' <<<"$inspect" >/dev/null || return 1
+  timeout 8 docker update --restart=no "$container" >/dev/null || return 1
+  exec 8</proc/self/ns/net
+  flock -x -w 8 8 || return 1
+  timeout 5 docker pause "$container" >/dev/null || return 1
+  relay_legacy_frozen "$record" >/dev/null || return 1
+  rules="$(timeout 5 iptables-save | awk -v owner="awg-forge-relay-$relay_id-" 'index($0,owner)')" || return 1
+  [[ "$rules" == "$(jq -r '.rules' <<<"$record")" ]] || return 1
+  if relay_known_path "$relay_dir/runtime/mapping"; then
+    relay_private_file "$relay_dir/runtime/mapping" &&
+      [[ "$(cat -- "$relay_dir/runtime/mapping")" == \
+        "$(jq -r '.mapping | [.local_ip,.listen_port,.target_ip,.target_port] | join(" ")' <<<"$record")" ]] || return 1
+  fi
+  # The source record is already durable. Record that its contents matched
+  # while the original writer was fenced, before allowing the kill step.
+  relay_atomic_write "$manager_owner/$relay_id.frozen" <<<"$(jq -r '.container_id' <<<"$record")"
+)
+
+relay_legacy_stopped() {
+  local inspect
+  inspect="$(relay_legacy_record_inspect "$1")" || return 1
+  jq -e '(.State.Status == "exited" or .State.Status == "created") and .State.Pid == 0 and (.State.Running|not) and
+    .HostConfig.RestartPolicy.Name == "no"' <<<"$inspect" >/dev/null
+}
+
+relay_legacy_kill_frozen() {
+  local record="$1" path n inspect
+  path="$(relay_legacy_frozen "$record")" || return 1
+  printf '1\n' >"$path/cgroup.kill" || return 1
+  for ((n=0; n<20; n++)); do
+    if relay_legacy_stopped "$record"; then
+      inspect="$(relay_legacy_record_inspect "$record")" || return 1
+      jq -e '.State.ExitCode == 137' <<<"$inspect" >/dev/null
+      return
+    fi
+    sleep 0.25
+  done
+  return 1
+}
+
+relay_migration_plan_row() {
+  local backup state entry owner
+  owner="$(relay_owner "$relay_id")" || return 1
+  if [[ "$migration_to" == shared && "$owner" == legacy ]]; then
+    relay_legacy_plan
+    return
+  fi
+  if [[ "$migration_to" != legacy || "$owner" != shared ]]; then
+    fail "FOREIGN_OWNER id=$relay_id"
+    return 1
+  fi
+  relay_private_file "$manager_owner/$relay_id.backup" || return 1
+  backup="$(cat -- "$manager_owner/$relay_id.backup")" || return 1
+  state="$(relay_disk_state)" || return 1
+  entry="$(jq -ce --arg id "$relay_id" --argjson backup "$backup" --arg hash "$(relay_hash <<<"$backup")" '
+    .entries[$id] | select(.legacy.backup_hash == $hash and .listen_port == $backup.listen_port and
+      .target == $backup.target and .mapping == $backup.mapping)
+  ' <<<"$state")" || return 1
+  relay_legacy_backup_image_matches "$backup" || return 1
+  jq -cS --argjson entry "$entry" --arg image "$(jq -r '.image' <<<"$state")" '
+    . + {shared_mapping:$entry.mapping,shared_image:$image,token:$entry.token,backend:"shared"}
+  ' <<<"$backup"
+}
+
+relay_migration_fact() {
+  local status="$1" previous="$2" evidence="$3" request
+  request="$(jq -ce --arg status "$status" --arg id "$relay_id" --argjson evidence "$evidence" --arg step "$4" '
+    {v:1,op:"migration",step:$step,tx:.tx,id:$id,nonce:.nonce,expected_revision:.revision,plan_hash:.plan_hash,
+      host:($evidence|del(.image,.mapping) + {state:$status})}
+  ' <<<"$previous")" || return 1
+  relay_manager_call "$request"
+}
+
+relay_migration_status() {
+  local request
+  request="$(jq -cn --arg id "$relay_id" --arg tx "$1" '{v:1,op:"status",id:$id,tx:$tx}')" || return 1
+  relay_manager_call "$request"
+}
+
+relay_migration_evidence() {
+  local backup="$1" hash compose
+  hash="$(relay_hash <<<"$backup")" || return 1
+  compose="$(jq -jr '.compose' <<<"$backup" | relay_hash)" || return 1
+  jq -c --arg hash "$hash" --arg compose "$compose" '
+    {image:.image_id,container_id,compose_hash:$compose,backup_hash:$hash,mapping}
+  ' <<<"$backup"
+}
+
+relay_migration_delete_legacy() (
+  local backup="$1" container file
+  container="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+  relay_legacy_backup_image_matches "$backup" || return 1
+  if [[ -n "$container" ]]; then
+    [[ "$container" == "$(jq -r '.container_id' <<<"$backup")" ]] &&
+      relay_legacy_stopped "$backup" || return 1
+    timeout 10 docker rm "$container" >/dev/null || return 1
+  fi
+  exec 8</proc/self/ns/net
+  flock -x -w 8 8 || return 1
+  relay_project_absent "awg-forge-relay-$relay_id" && relay_guard_valid "$relay_dir" || return 1
+  for file in "$current" "$relay_dir/runtime/mapping"; do
+    if relay_known_path "$file"; then
+      relay_private_file "$file" || return 1
+    fi
+  done
+  if relay_known_path "$current"; then
+    [[ "$(relay_hash <"$current")" == "$(jq -jr '.compose' <<<"$backup" | relay_hash)" ]] || return 1
+  fi
+  if relay_known_path "$relay_dir/runtime/mapping"; then
+    [[ "$(cat -- "$relay_dir/runtime/mapping")" == \
+      "$(jq -r '.mapping | [.local_ip,.listen_port,.target_ip,.target_port] | join(" ")' <<<"$backup")" ]] || return 1
+    rm -- "$relay_dir/runtime/mapping" && sync -- "$relay_dir/runtime" || return 1
+  fi
+  rm -f -- "$current" && sync -- "$relay_dir"
+)
+
+relay_migration_publish_legacy() (
+  local backup="$1" port listeners rules
+  port="$(jq -er '.listen_port' <<<"$backup")" || return 1
+  relay_legacy_backup_image_matches "$backup" || return 1
+  exec 8</proc/self/ns/net
+  flock -x -w 8 8 || return 1
+  relay_project_absent "awg-forge-relay-$relay_id" && relay_guard_valid "$relay_dir" &&
+    ! relay_known_path "$relay_dir/runtime/mapping" || return 1
+  relay_check_local_awg_ports "$port" || return 1
+  listeners="$(timeout 5 ss -H -uan "sport = :$port")" && [[ -z "$listeners" ]] || return 1
+  rules="$(timeout 5 iptables-save -t nat)" || return 1
+  # The writer has already checked DNAT and conntrack. Refuse changes to the
+  # PREROUTING/auxiliary chains between its proof and publication.
+  [[ "$(awk -v port="$port" '/^-A / && /-j DNAT/ && ($0 ~ /--dports|--dport [0-9]+:/ ||
+    $0 ~ ("--dport " port " ")) {print}' <<<"$rules")" == "" ]] || return 1
+  mkdir -p -- "$relay_dir/runtime" &&
+    relay_private_dir "$relay_dir/runtime" || return 1
+  if relay_known_path "$current"; then
+    relay_private_file "$current" &&
+      [[ "$(relay_hash <"$current")" == "$(jq -jr '.compose' <<<"$backup" | relay_hash)" ]]
+  else
+    jq -jr '.compose' <<<"$backup" | relay_atomic_write "$current"
+  fi
+)
+
+relay_migration_restore_legacy() {
+  local backup="$1" container inspect
+  container="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+  if [[ -z "$container" ]]; then
+    relay_migration_publish_legacy "$backup" || return 1
+    timeout 45 docker compose --project-name "awg-forge-relay-$relay_id" --project-directory "$relay_dir" \
+      -f "$current" up -d --wait --wait-timeout 35 --pull never --no-recreate relay >&2 || return 1
+    container="$(relay_project_id "awg-forge-relay-$relay_id")" && [[ -n "$container" ]] || return 1
+  fi
+  relay_private_file "$current" &&
+    [[ "$(relay_hash <"$current")" == "$(jq -jr '.compose' <<<"$backup" | relay_hash)" ]] || return 1
+  inspect="$(relay_legacy_inspect "$container" "$(jq -er '.config_hash' <<<"$backup")" "$(jq -er '.image_id' <<<"$backup")")" || return 1
+  jq -e --argjson backup "$backup" '.State.Running and (.State.Paused | not) and (.State.Restarting | not) and
+    .Config.Image == $backup.image and .HostConfig.RestartPolicy == $backup.restart' <<<"$inspect" >/dev/null &&
+    relay_runtime_action "$current" status >/dev/null
+}
+
+relay_migration_release_guard() {
+  local marker="$manager_owner/$relay_id.release"
+  if ! relay_known_path "$marker"; then
+    relay_guard_valid "$relay_dir" && relay_private_file "$current" &&
+      relay_atomic_write "$marker" <<<"$relay_id" || return 1
+  fi
+  relay_private_file "$marker" && [[ "$(cat -- "$marker")" == "$relay_id" ]] || return 1
+  if relay_known_path "$next"; then
+    relay_guard_valid "$relay_dir" && relay_private_file "$current" &&
+      rmdir -- "$next" && sync -- "$relay_dir" || return 1
+  fi
+  rm -f -- "$manager_owner/$relay_id.json" "$marker" && sync -- "$manager_owner"
+}
+
+relay_migration_continue() {
+  local direction="$1" backup="$2" evidence="$3" answer="$4" step container
+  step="$(jq -er '.step' <<<"$answer")" || return 1
+  case "$direction:$step" in
+    shared:snapshot)
+      relay_legacy_backup_image_matches "$backup" || return 1
+      relay_legacy_freeze "$backup" || { fail "STALE_PLAN id=$relay_id"; return 1; }
+      answer="$(relay_migration_fact frozen "$answer" "$evidence" snapshot)" || return 1
+      relay_migration_continue "$direction" "$backup" "$evidence" "$answer"
+      ;;
+    shared:activate)
+      if ! relay_legacy_stopped "$backup"; then
+        relay_legacy_backup_image_matches "$backup" || return 1
+        relay_legacy_kill_frozen "$backup" || return 1
+      fi
+      answer="$(relay_migration_fact stopped "$answer" "$evidence" activate)" || return 1
+      relay_migration_continue "$direction" "$backup" "$evidence" "$answer"
+      ;;
+    shared:finalize)
+      relay_migration_delete_legacy "$backup" || return 1
+      relay_migration_fact cleared "$answer" "$evidence" finalize >/dev/null
+      ;;
+    legacy:snapshot|legacy:activate|legacy:restore)
+      container="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+      [[ -z "$container" ]] || return 1
+      relay_legacy_backup_image_matches "$backup" || return 1
+      answer="$(relay_migration_fact stopped "$answer" "$evidence" "$step")" || return 1
+      relay_migration_continue "$direction" "$backup" "$evidence" "$answer"
+      ;;
+    legacy:finalize)
+      relay_migration_restore_legacy "$backup" &&
+        relay_migration_fact running "$answer" "$evidence" finalize >/dev/null &&
+        relay_migration_release_guard
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+relay_reverse_mapping_matches() {
+  local record="$1" expected
+  relay_private_dir "$relay_dir/runtime" && relay_private_file "$relay_dir/runtime/mapping" &&
+    ! relay_known_path "$relay_dir/runtime/mapping.next" || return 1
+  expected="$(jq -er '.mapping | [.local_ip,.listen_port,.target_ip,.target_port] | join(" ")' <<<"$record")" || return 1
+  [[ "$(cat -- "$relay_dir/runtime/mapping")" == "$expected" ]]
+}
+
+relay_reverse_fence() {
+  local backup="$1" container inspect record rules marker="$manager_owner/$relay_id.reverse"
+  container="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+  if [[ -z "$container" ]]; then printf '%s' "$backup"; return; fi
+  inspect="$(relay_legacy_inspect "$container" "$(jq -er '.config_hash' <<<"$backup")" \
+    "$(jq -er '.image_id' <<<"$backup")")" || return 1
+  rules="$(timeout 5 iptables-save | awk -v owner="awg-forge-relay-$relay_id-" 'index($0,owner)')" || return 1
+  record="$(jq -ce --argjson inspect "$inspect" --arg rules "$rules" '. + {container_id:$inspect.Id,
+    pid:$inspect.State.Pid,started:$inspect.State.StartedAt,restart:$inspect.HostConfig.RestartPolicy,rules:$rules}' <<<"$backup")" || return 1
+  if jq -e '.State.Running' <<<"$inspect" >/dev/null; then
+    if jq -e '.State.Paused' <<<"$inspect" >/dev/null; then
+      relay_private_file "$marker" || return 1
+      record="$(cat -- "$marker")" || return 1
+      jq -e --argjson backup "$backup" --argjson inspect "$inspect" '
+        .container_id == $inspect.Id and .pid == $inspect.State.Pid and .started == $inspect.State.StartedAt and
+        .mapping == $backup.mapping and .config_hash == $backup.config_hash and
+        .image == $backup.image and .image_id == $backup.image_id
+      ' <<<"$record" >/dev/null || return 1
+    else
+      relay_reverse_mapping_matches "$record" || return 1
+      relay_atomic_write "$marker" <<<"$record" || return 1
+      if ! relay_legacy_freeze "$record"; then
+        relay_legacy_unpause "$record" || return 1
+        return 1
+      fi
+    fi
+    if ! relay_reverse_mapping_matches "$record" || ! relay_legacy_backup_image_matches "$record"; then
+      relay_legacy_unpause "$record" || return 1
+      return 1
+    fi
+    relay_legacy_kill_frozen "$record" || return 1
+  else
+    relay_legacy_backup_image_matches "$record" || return 1
+    timeout 8 docker update --restart=no "$container" >/dev/null || return 1
+    relay_legacy_stopped "$record" || return 1
+  fi
+  printf '%s' "$record"
+}
+
+relay_migration_recover() {
+  local tx="$1" direction="$2" backup="$3" answer evidence step container
+  evidence="$(relay_migration_evidence "$backup")" &&
+    answer="$(relay_migration_status "$tx")" || return 1
+  step="$(jq -r '.step // ""' <<<"$answer")" || return 1
+  if jq -e '.committed' <<<"$answer" >/dev/null; then
+    if [[ "$direction" == shared && "$step" == finalize ]]; then
+      relay_migration_continue shared "$backup" "$evidence" "$answer"
+    elif [[ "$direction" == legacy ]] && relay_guard_valid "$relay_dir"; then
+      relay_migration_restore_legacy "$backup" && relay_migration_release_guard
+    fi
+    return
+  fi
+  if [[ "$(jq -r '.phase' <<<"$answer")" == ROLLED_BACK ]]; then
+    if [[ "$direction" == shared ]]; then relay_migration_release_guard; fi
+    return
+  fi
+  if [[ "$direction" == shared ]]; then
+    container="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+    if [[ "$step" == finalize && -n "$container" && "$container" != "$(jq -er '.container_id' <<<"$backup")" ]]; then
+      relay_migration_restore_legacy "$backup" &&
+        relay_migration_fact running "$answer" "$evidence" finalize >/dev/null &&
+        relay_migration_release_guard
+      return
+    fi
+    if relay_legacy_unpause "$backup"; then
+      relay_runtime_action "$current" status >/dev/null &&
+        relay_migration_fact running "$answer" "$evidence" abort >/dev/null &&
+        relay_migration_release_guard
+      return
+    fi
+    relay_legacy_stopped "$backup" || relay_project_absent "awg-forge-relay-$relay_id" || return 1
+    relay_legacy_backup_image_matches "$backup" || return 1
+    if [[ "$step" != finalize ]]; then
+      answer="$(relay_migration_fact stopped "$answer" "$evidence" restore)" || return 1
+    fi
+    if relay_legacy_stopped "$backup" || relay_project_absent "awg-forge-relay-$relay_id"; then
+      relay_migration_delete_legacy "$backup" || return 1
+    fi
+    relay_migration_restore_legacy "$backup" &&
+      relay_migration_fact running "$answer" "$evidence" finalize >/dev/null &&
+      relay_migration_release_guard
+  else
+    local candidate
+    container="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+    if [[ "$step" == finalize && -n "$container" ]] && relay_migration_restore_legacy "$backup"; then
+      relay_migration_fact running "$answer" "$evidence" finalize >/dev/null &&
+        relay_migration_release_guard
+      return
+    fi
+    # Before legacy publication, abort can restore shared rules without the image.
+    if [[ "$step" == finalize || "$step" == abort ]] &&
+      { [[ -n "$container" ]] || relay_known_path "$current" || relay_known_path "$relay_dir/runtime/mapping"; }; then
+      relay_legacy_backup_image_matches "$backup" || return 1
+      candidate="$(relay_reverse_fence "$backup")" || return 1
+      if [[ "$step" == finalize ]] && relay_known_path "$current"; then
+        answer="$(relay_migration_fact stopped "$answer" "$evidence" cancel-legacy)" || return 1
+      fi
+      relay_migration_delete_legacy "$candidate" || return 1
+    fi
+    relay_project_absent "awg-forge-relay-$relay_id" && ! relay_known_path "$current" &&
+      ! relay_known_path "$relay_dir/runtime/mapping" && ! relay_known_path "$relay_dir/runtime/mapping.next" || return 1
+    relay_migration_fact stopped "$answer" "$evidence" abort >/dev/null
+  fi
+}
+
+relay_migration_token_ready() {
+  local token="$1" marker="$manager_owner/$1.token" path="$relay_root/$1" rules
+  [[ "$token" =~ ^[a-f0-9]{16}$ && "$token" != "$relay_id" ]] || return 1
+  if ! relay_known_path "$marker"; then
+    relay_legacy_token_free "$token"
+    return
+  fi
+  relay_private_file "$marker" && [[ "$(cat -- "$marker")" == "$relay_id" ]] &&
+    relay_project_absent "awg-forge-relay-$token" &&
+    ! relay_known_path "$path/compose.yaml" && ! relay_known_path "$path/runtime" || return 1
+  rules="$(timeout 6 iptables-save)" || return 1
+  [[ "$rules" != *"awg-forge-relay-$token-"* ]] || return 1
+  if [[ "${2:-}" == pending ]] && ! relay_known_path "$path/compose.next.yaml"; then
+    ! relay_known_path "$path" || relay_private_dir "$path"
+  else
+    relay_guard_valid "$path"
+  fi
+}
+
+relay_migrate_one() {
+  local row="$1" backup tx token state evidence request answer
+  tx="$(relay_random_hex 16)" && state="$(relay_disk_state)" || return 1
+  if [[ "$migration_to" == shared ]]; then
+    backup="$row"
+    relay_atomic_write "$manager_owner/$relay_id.backup" <<<"$backup" || return 1
+    token="$(jq -er --arg id "$relay_id" '.tombstones[$id].token // empty' <<<"$state")" || token=""
+    if [[ -z "$token" ]]; then token="$(relay_new_token)" || return 1; fi
+  else
+    backup="$(cat -- "$manager_owner/$relay_id.backup")" || return 1
+    token="$(jq -er '.token' <<<"$row")" || return 1
+  fi
+  evidence="$(relay_migration_evidence "$backup")" || return 1
+  request="$(jq -cn --arg id "$relay_id" --arg tx "$tx" --arg token "$token" --arg to "$migration_to" \
+    --argjson row "$row" --argjson revision "$(jq -er .revision <<<"$state")" --argjson legacy "$evidence" '
+      {v:1,op:"prepare",action:("migrate-to-"+$to),id:$id,tx:$tx,token:$token,
+        expected_revision:$revision,listen_port:$row.listen_port,target:$row.target,legacy:$legacy}
+    ')" || return 1
+  answer="$(relay_manager_call "$request")" || return 1
+  if [[ "$migration_to" == shared ]]; then
+    [[ "$(relay_owner "$relay_id")" == legacy ]] && relay_migration_token_ready "$token" &&
+      relay_record_owner "$token" "$tx" && relay_guard_create "$relay_id" && relay_guard_create "$token" || return 1
+  fi
+  if ! relay_migration_continue "$migration_to" "$backup" "$evidence" "$answer"; then
+    relay_migration_recover "$tx" "$migration_to" "$backup" || fail "RECOVERY_REQUIRED id=$relay_id"
+    return 1
+  fi
+}
+
+relay_migrate() {
+  local row plan hash committed="" n=0 prior
+  local -a rows=()
+  for relay_id in "${relay_ids[@]}"; do
+    relay_dir="$relay_root/$relay_id"
+    current="$relay_dir/compose.yaml"
+    next="$relay_dir/compose.next.yaml"
+    row="$(relay_migration_plan_row)" || { fail "migration preflight blocked id=$relay_id"; return 1; }
+    rows+=("$row")
+  done
+  plan="$(printf '%s\n' "${rows[@]}" | jq -csS --arg to "$migration_to" '{to:$to,entries:.}')" || return 1
+  hash="$(relay_hash <<<"$plan")" || return 1
+  if [[ "$migration_apply" == false ]]; then
+    jq '{to,entries:[.entries[] | {id,listen_port,target,backend,image,mapping,shared_mapping}]}' <<<"$plan"
+    printf 'PLAN %s\n' "$hash"
+    return
+  fi
+  [[ "$hash" == "$migration_hash" ]] || { fail "STALE_PLAN: run relay migrate without --apply"; return 1; }
+  relay_manager_bootstrap || return 1
+  for relay_id in "${relay_ids[@]}"; do
+    relay_dir="$relay_root/$relay_id"
+    current="$relay_dir/compose.yaml"
+    next="$relay_dir/compose.next.yaml"
+    prior="${rows[n]}"
+    row="$(relay_migration_plan_row)" || return 1
+    if [[ "$row" != "$prior" ]]; then
+      fail "STALE_PLAN: run relay migrate without --apply"
+      return 1
+    fi
+    if ! relay_migrate_one "$row"; then
+      printf 'MIGRATION_PARTIAL committed=%s pending=%s\n' "$committed" "${relay_ids[*]:n}" >&2
+      return 1
+    fi
+    committed="$committed $relay_id"
+    n=$((n+1))
+  done
+  if [[ "$migration_to" == legacy ]]; then relay_last_cleanup || return 1; fi
+  printf 'MIGRATION_COMMITTED%s\n' "$committed"
+}
+
+relay_upgrade_request() {
+  local operation="$1" tx="$2" image="$3" revision="$4" request
+  request="$(jq -cn --arg op "$operation" --arg tx "$tx" --arg image "$image" --argjson revision "$revision" '
+    {v:1,op:$op,tx:$tx,image:$image,expected_revision:$revision}
+  ')" || return 1
+  relay_manager_call "$request"
+}
+
+relay_upgrade_install() {
+  local desired="$1" staged="$2" changed
+  changed="$(relay_manager_write_compose "$desired" "$staged")" || return 1
+  relay_atomic_write "$manager_install" <<<"$desired" &&
+    relay_atomic_write "$manager_compose" <<<"$changed" || return 1
+  manager_metadata="$desired"
+  relay_manager_start
+}
+
+relay_upgrade_recover() {
+  local record state tx candidate old revision container installed digest
+  relay_private_file "$manager_upgrade" || return 1
+  record="$(cat -- "$manager_upgrade")" && state="$(relay_disk_state)" || return 1
+  tx="$(jq -er '.tx' <<<"$record")" && candidate="$(jq -ce '.candidate' <<<"$record")" &&
+    old="$(jq -ce '.old' <<<"$record")" || return 1
+  digest="$(jq -er '.digest' <<<"$candidate")" || return 1
+  if jq -e --arg tx "$tx" --arg digest "$digest" '
+      .upgrade.tx == $tx and .upgrade.phase == "COMMITTED" and .image == $digest
+    ' <<<"$state" >/dev/null; then
+    manager_metadata="$candidate"
+    relay_manager_start || return 1
+    rm -- "$manager_upgrade" && sync -- "$manager_dir"
+    return
+  fi
+  container="$(relay_project_id "$RELAY_MANAGER_PROJECT")" || return 1
+  if [[ -n "$container" ]]; then
+    installed="$(relay_manager_installation)" || return 1
+    manager_metadata="$installed"
+    # If prepare was rejected, the original manager can still serve all
+    # directions. Avoid stopping it only to clear the host-side intent.
+    if [[ "$installed" == "$old" ]] && jq -e --arg tx "$tx" '.upgrade.tx != $tx' <<<"$state" >/dev/null &&
+      relay_manager_online '{"v":1,"op":"health"}' >/dev/null; then
+      state="$(relay_disk_state)" || return 1
+      if jq -e --arg tx "$tx" '.upgrade.tx != $tx' <<<"$state" >/dev/null; then
+        rm -- "$manager_upgrade" && sync -- "$manager_dir"
+        return
+      fi
+    fi
+    relay_manager_shutdown "$container" || return 1
+    # A commit reply may have been lost while the new writer was still
+    # completing its CAS. Re-read only after that writer has exited.
+    state="$(relay_disk_state)" || return 1
+    if jq -e --arg tx "$tx" --arg digest "$digest" '
+      .upgrade.tx == $tx and .upgrade.phase == "COMMITTED" and .image == $digest
+    ' <<<"$state" >/dev/null; then
+      relay_upgrade_install "$candidate" true &&
+        rm -- "$manager_upgrade" && sync -- "$manager_dir"
+      return
+    fi
+  fi
+  if jq -e --arg tx "$tx" '.upgrade.tx == $tx and .upgrade.phase == "PREPARED"' <<<"$state" >/dev/null; then
+    manager_metadata="$old"
+    manager_mode=offline
+    revision="$(jq -er '.revision' <<<"$state")" || return 1
+    relay_upgrade_request upgrade-abort "$tx" "$(jq -er '.digest' <<<"$candidate")" "$revision" >/dev/null || return 1
+  fi
+  relay_upgrade_install "$old" false &&
+    rm -- "$manager_upgrade" && sync -- "$manager_dir"
+}
+
+relay_manager_upgrade() {
+  local state candidate desired digest tx revision prepared container old
+  if relay_known_path "$manager_upgrade"; then
+    relay_upgrade_recover
+    return
+  fi
+  old="$(relay_manager_installation)" || return 1
+  state="$(relay_disk_state)" || return 1
+  if [[ "$action" == rollback ]]; then
+    desired="$(jq -ce '.previous' <<<"$old")" || { fail "no compatible previous relay manager image"; return 1; }
+    digest="$(jq -er '.digest' <<<"$desired")" || return 1
+    [[ "$digest" == "$(jq -r '.previous_image' <<<"$state")" ]] || return 1
+    relay_manager_ensure_image "$desired" && relay_manager_probe "$digest" || return 1
+  else
+    desired="$(relay_manager_resolve "$version")" || return 1
+  fi
+  digest="$(jq -er '.digest' <<<"$desired")" || return 1
+  if [[ "$digest" == "$(jq -er '.digest' <<<"$old")" ]]; then
+    ok "relay manager image is already active"
+    return
+  fi
+  relay_manager_ensure_image "$old" && relay_manager_probe "$(jq -er '.digest' <<<"$old")" || return 1
+  candidate="$(jq -cn --argjson old "$old" --argjson desired "$desired" '
+      $desired + {identity:$old.identity,previous:($old|del(.previous))}
+    ')" || return 1
+  tx="$(relay_random_hex 16)" && relay_manager_mode read && [[ "$manager_mode" == online ]] || return 1
+  jq -cn --arg tx "$tx" --argjson old "$old" --argjson candidate "$candidate" '{tx:$tx,old:$old,candidate:$candidate}' |
+    relay_atomic_write "$manager_upgrade" || return 1
+  revision="$(jq -er '.revision' <<<"$state")" || return 1
+  prepared="$(relay_upgrade_request upgrade-prepare "$tx" "$digest" "$revision")" || {
+    relay_upgrade_recover || fail "RECOVERY_REQUIRED relay upgrade"
+    return 1
+  }
+  container="$(relay_project_id "$RELAY_MANAGER_PROJECT")" || return 1
+  if [[ -z "$container" ]] || ! relay_manager_shutdown "$container" ||
+    ! relay_manager_copy_state ||
+    ! relay_upgrade_install "$candidate" true ||
+    ! revision="$(jq -er '.revision' <<<"$prepared")" ||
+    ! relay_upgrade_request upgrade-verify "$tx" "$digest" "$revision" >/dev/null ||
+    ! relay_upgrade_request upgrade-commit "$tx" "$digest" "$revision" >/dev/null; then
+    relay_upgrade_recover || fail "RECOVERY_REQUIRED relay upgrade"
+    return 1
+  fi
+  rm -- "$manager_upgrade" && sync -- "$manager_dir"
+}
+
+relay_manager_copy_state() {
+  relay_private_file "$manager_store/state.json" &&
+    relay_atomic_write "$manager_dir/upgrade-state.json" <"$manager_store/state.json"
+}
+
+relay_recover_host_id() {
+  local state transaction tx token direction backup inspect
+  relay_manager_mode mutate || return 1
+  state="$(relay_disk_state)" || return 1
+  transaction="$(jq -ce --arg id "$relay_id" '
+    [.transactions[] | select(.id == $id)] | sort_by(.revision) | last // {}
+  ' <<<"$state")" || return 1
+  tx="$(jq -r '.tx // ""' <<<"$transaction")" || return 1
+  direction="$(jq -r '.action // ""' <<<"$transaction")" || return 1
+  if [[ "$direction" == migrate-to-* ]]; then
+    relay_private_file "$manager_owner/$relay_id.backup" || return 1
+    backup="$(cat -- "$manager_owner/$relay_id.backup")" || return 1
+    [[ "$(relay_hash <<<"$backup")" == "$(jq -er '.legacy.backup_hash' <<<"$transaction")" &&
+      "$(jq -er '.id' <<<"$backup")" == "$relay_id" &&
+      "$(jq -er '.container_id' <<<"$backup")" == "$(jq -er '.legacy.container_id' <<<"$transaction")" ]] || return 1
+    if [[ "$direction" == migrate-to-shared && "$(jq -r '.step' <<<"$transaction")" == snapshot ]]; then
+      token="$(jq -er '.next.token | select(test("^[a-f0-9]{16}$"))' <<<"$transaction")" || return 1
+      inspect="$(relay_legacy_record_inspect "$backup")" || return 1
+      [[ "$(relay_project_id "awg-forge-relay-$relay_id")" == "$(jq -r '.container_id' <<<"$backup")" ]] &&
+        jq -e --argjson backup "$backup" '.State.Pid == $backup.pid and .State.StartedAt == $backup.started' \
+          <<<"$inspect" >/dev/null &&
+        relay_private_file "$current" && [[ "$(relay_hash <"$current")" == "$(jq -jr '.compose' <<<"$backup" | relay_hash)" ]] &&
+        relay_migration_token_ready "$token" pending && relay_record_owner "$token" "$tx" &&
+        relay_guard_create "$token" && relay_guard_create "$relay_id" || return 1
+    fi
+    relay_migration_recover "$tx" "${direction#migrate-to-}" "$backup"
+    return
+  fi
+  token="$(jq -r '.next.token // .old.token // ""' <<<"$transaction")" || return 1
+  if [[ "$token" =~ ^[a-f0-9]{16}$ ]] && { ! relay_guard_valid "$relay_dir" || ! relay_guard_valid "$relay_root/$token"; }; then
+    # A cached legacy installer could have won the interval before either
+    # guard was installed. Reclassify both namespaces before repairing a guard.
+    local path id rules
+    [[ "$token" != "$relay_id" && -n "$tx" ]] || return 1
+    if relay_known_path "$manager_owner/$relay_id.json"; then
+      relay_private_file "$manager_owner/$relay_id.json" &&
+        jq -e --arg id "$relay_id" --arg token "$token" --arg tx "$tx" \
+          '.id == $id and .token == $token and .tx == $tx' "$manager_owner/$relay_id.json" >/dev/null || return 1
+    elif relay_known_path "$manager_owner/$token.token"; then
+      return 1
+    fi
+    if relay_known_path "$manager_owner/$token.token"; then
+      relay_private_file "$manager_owner/$token.token" &&
+        [[ "$(cat -- "$manager_owner/$token.token")" == "$relay_id" ]] || return 1
+    fi
+    rules="$(timeout 6 iptables-save)" || return 1
+    for id in "$relay_id" "$token"; do
+      [[ "$rules" != *"awg-forge-relay-$id-"* ]] || return 1
+      path="$relay_root/$id"
+      relay_project_absent "awg-forge-relay-$id" || return 1
+      if relay_known_path "$path"; then
+        relay_private_dir "$path" &&
+          ! relay_known_path "$path/compose.yaml" && ! relay_known_path "$path/runtime" &&
+          { ! relay_known_path "$path/compose.next.yaml" || relay_guard_valid "$path"; } || return 1
+      fi
+    done
+    relay_record_owner "$token" "$tx" &&
+      relay_guard_create "$relay_id" && relay_guard_create "$token" || return 1
+  fi
+  relay_shared_dispatch
+}
+
+relay_discard_legacy_candidate() {
+  rm -- "$next" || return 1
+  if [[ "$owner" == free ]]; then
+    rmdir -- "$relay_dir/runtime" "$relay_dir" || return 1
+  fi
+}
+
 relay_main() (
   local action=apply relay_id="" version="" listen_port="" destination="" target_host target_ip target_port
   local route local_ip interface relay_root=/opt/awg-forge-relays relay_dir current next
+  local migration_to=shared migration_apply=false migration_hash="" read_only=false relay_count=0
+  local -a relay_ids=()
   case "${1:-}" in
-    status|diagnose|remove) action="$1"; shift ;;
+    list|status|diagnose|remove|recover|migrate|upgrade|rollback) action="$1"; shift ;;
   esac
   while (( $# > 0 )); do
+    if [[ "$1" == --apply && "$action" == migrate ]]; then
+      migration_apply=true
+      shift
+      continue
+    fi
     if (( $# < 2 )); then
       fail "missing value for $1"
       return 1
     fi
     case "$1" in
-      --id) relay_id="$2" ;;
+      --id)
+        [[ "$2" =~ ^[0-9a-f]{16}$ ]] && [[  " ${relay_ids[*]:-} " != *" $2 "* ]] || {
+          fail "invalid or duplicate relay ID"
+          return 1
+        }
+        relay_id="$2"
+        relay_ids+=("$relay_id")
+        relay_count=$((relay_count+1))
+        ;;
       --version) version="$2" ;;
       --listen-port) listen_port="$2" ;;
       --target) destination="$2" ;;
+      --to)
+        [[ "$action" == migrate && ( "$2" == legacy || "$2" == shared ) ]] || return 1
+        migration_to="$2"
+        ;;
+      --plan)
+        [[ "$action" == migrate && "$2" =~ ^[a-f0-9]{64}$ ]] || return 1
+        migration_hash="$2"
+        ;;
       *) fail "unknown relay option $1"; return 1 ;;
     esac
     shift 2
   done
-  if [[ ! "$relay_id" =~ ^[0-9a-f]{16}$ ]]; then
-    fail "relay --id must contain 16 lowercase hexadecimal characters"
-    return 1
-  fi
+  case "$action" in
+    status) (( relay_count <= 1 )) || return 1; read_only=true ;;
+    list) (( relay_count == 0 )) || return 1; read_only=true ;;
+    diagnose) (( relay_count == 1 )) || return 1; read_only=true ;;
+    upgrade|rollback) (( relay_count == 0 )) || return 1 ;;
+    recover) (( relay_count <= 1 )) || return 1 ;;
+    migrate)
+      (( relay_count > 0 )) || return 1
+      if [[ "$migration_apply" == true ]]; then
+        [[ -n "$migration_hash" ]] || { fail "relay migrate --apply requires --plan HASH"; return 1; }
+      else
+        [[ -z "$migration_hash" ]] || return 1
+        read_only=true
+      fi
+      ;;
+    *) (( relay_count == 1 )) || { fail "relay --id requires one 16-character lowercase hexadecimal ID"; return 1; } ;;
+  esac
   if [[ "$(uname -s)" != Linux ]] || ! running_as_root; then
     fail "run the relay installer as root on Linux"
     return 1
   fi
   if [[ "$action" == apply ]]; then
-    if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ||
-      ! "$listen_port" =~ ^[1-9][0-9]{0,4}$ ||
+    if ! relay_supported_panel "$version"; then
+      fail "unsupported panel version $version; use the installer for that release"
+      return 1
+    fi
+    if [[ ! "$listen_port" =~ ^[1-9][0-9]{0,4}$ ||
       ! "$destination" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,253}:[1-9][0-9]{0,4}$ ]]; then
       fail "usage: install.sh relay --id ID --version vX.Y.Z --listen-port PORT --target HOST:PORT"
       return 1
@@ -2051,36 +3450,132 @@ relay_main() (
       return 1
     fi
     ensure_host_dependencies relay || return 1
-  else
-    local dependency
-    for dependency in docker flock jq; do
-      have "$dependency" || { fail "relay installer requires $dependency"; return 1; }
-    done
-    host_compose_available relay || { fail "relay installer requires Docker Compose v2"; return 1; }
+  elif [[ -n "$listen_port$destination" || ( "$action" != upgrade && -n "$version" ) ]]; then
+    fail "relay options do not match $action"
+    return 1
   fi
-  local docker_endpoint
-  if ! docker_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" ||
-    [[ "$docker_endpoint" != unix://* || "${DOCKER_HOST:-unix://}" != unix://* ]]; then
-    fail "relay installer requires a local Docker daemon"
+  local dependency
+  for dependency in flock jq timeout; do
+    have "$dependency" || { fail "relay installer requires $dependency"; return 1; }
+  done
+  local docker_endpoint="" docker_available=false
+  if [[ "$action" != list ]] && ! have docker; then
+    fail "DOCKER_UNAVAILABLE: relay installer requires docker"
+    return 1
+  fi
+  if have docker && docker_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" &&
+    [[ "$docker_endpoint" == unix://* && "${DOCKER_HOST:-unix://}" == unix://* ]] &&
+    timeout 10 docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+    docker_available=true
+  fi
+  if [[ "$docker_available" == true ]]; then
+    host_compose_available relay || { fail "relay installer requires Docker Compose v2"; return 1; }
+  elif [[ "$action" != list && "$action" != status && "$action" != diagnose ]]; then
+    fail "DOCKER_UNAVAILABLE: relay installer requires a local Docker daemon"
     return 1
   fi
   local -x COMPOSE_REMOVE_ORPHANS=false
   umask 077
-  if [[ -L "$relay_root" || ( -e "$relay_root" && ! -d "$relay_root" ) ]]; then
-    fail "invalid relay installation directory"
-    return 1
+  if ! relay_known_path "$relay_root" && [[ "$read_only" == false ]]; then
+    mkdir -m 700 -- "$relay_root" || return 1
   fi
-  mkdir -p -- "$relay_root"
-  if [[ "$(stat -c '%u:%a' "$relay_root")" != 0:700 || -L "$relay_root/.lock" ]]; then
-    fail "relay installation directory must be root-owned with mode 0700"
-    return 1
+  if ! relay_known_path "$relay_root/.lock"; then
+    if [[ "$read_only" == true ]]; then
+      if ! relay_known_path "$relay_root" && [[ "$action" == list ]]; then
+        if [[ "$docker_available" == false ]]; then printf '%s\n' DOCKER_UNAVAILABLE; fi
+        return 0
+      fi
+      fail "relay installation lock is absent"
+      return 1
+    fi
+    relay_private_dir "$relay_root" && (set -C; : >"$relay_root/.lock") || return 1
   fi
-  exec 9>"$relay_root/.lock"
+  relay_private_dir "$relay_root" && relay_private_file "$relay_root/.lock" || {
+    fail "invalid relay installation directory or lock"
+    return 1
+  }
+  exec 9<>"$relay_root/.lock"
   flock -x -w 30 9 || { fail "relay installer is busy"; return 1; }
 
+  local manager_dir="$relay_root/.manager" manager_store manager_owner manager_compose manager_install manager_upgrade
+  local manager_mode=online manager_metadata="" owner
+  manager_store="$manager_dir/store"
+  manager_owner="$manager_dir/owners"
+  manager_compose="$manager_dir/compose.yaml"
+  manager_install="$manager_dir/install.json"
+  manager_upgrade="$manager_dir/upgrade.json"
+  relay_host_paths || return 1
+  if [[ "$action" == list ]]; then relay_list; return; fi
+  if relay_known_path "$manager_upgrade" && [[ "$read_only" == false ]]; then
+    case "$action" in
+      recover|upgrade|rollback) relay_upgrade_recover; return ;;
+      *) fail "RECOVERY_REQUIRED: run relay recover"; return 1 ;;
+    esac
+  fi
+  if [[ "$action" == migrate ]]; then
+    have iptables-save && have ss || { fail "migration requires iptables-save and ss"; return 1; }
+    relay_migrate
+    return
+  fi
+  if [[ "$action" == upgrade || "$action" == rollback ]]; then
+    relay_manager_upgrade
+    return
+  fi
+  if [[ -z "$relay_id" ]]; then
+    if [[ "$action" == status ]]; then relay_shared_dispatch; return; fi
+    fail "no pending relay manager upgrade; specify --id to recover a relay"
+    return 1
+  fi
   relay_dir="$relay_root/$relay_id"
   current="$relay_dir/compose.yaml"
   next="$relay_dir/compose.next.yaml"
+  if [[ "$action" == recover ]] && relay_known_path "$manager_owner/$relay_id.release"; then
+    relay_migration_release_guard
+    return
+  fi
+  owner="$(relay_owner "$relay_id")" || return 1
+  # A cached installer can win the interval between a durable PREPARED
+  # transaction and the first guard. A legacy directory alone cannot settle
+  # ownership while that transaction is still pending.
+  if [[ "$owner" == legacy ]] && relay_known_path "$manager_store/state.json"; then
+    local disk
+    disk="$(relay_disk_state)" || return 1
+    if jq -e --arg id "$relay_id" '
+      .entries[$id] != null or any(.transactions[]; .id == $id and
+        ((.step // "") != "" or .phase == "PREPARED" or .phase == "APPLYING" or .phase == "RECOVERY_REQUIRED"))
+    ' <<<"$disk" >/dev/null; then
+      owner=recovery
+    fi
+  fi
+  if [[ "$action" == recover && "$owner" != legacy && "$owner" != token ]]; then
+    relay_recover_host_id || { fail "RECOVERY_REQUIRED id=$relay_id"; return 1; }
+    return
+  fi
+  case "$owner" in
+    token) fail "FOREIGN_OWNER id=$relay_id"; return 1 ;;
+    recovery) fail "RECOVERY_REQUIRED id=$relay_id"; return 1 ;;
+    shared) relay_shared_dispatch; return ;;
+    free)
+      if [[ "$action" != apply ]]; then
+        printf 'RELAY_UNKNOWN id=%s\n' "$relay_id" >&2
+        return 1
+      fi
+      local status=0
+      relay_shared_dispatch || status=$?
+      if (( status == 0 )); then return 0; fi
+      [[ "$status" == 2 && "$version" =~ ^v0\.21\.[2-5]$ ]] || return 1
+      relay_legacy_token_free "$relay_id" || return 1
+      warn "installing legacy relay $relay_id with image $version"
+      ;;
+  esac
+  if [[ "$docker_available" == false ]]; then
+    printf '%s\n' DOCKER_UNAVAILABLE
+    return 1
+  fi
+  if [[ "$action" == apply && ! "$version" =~ ^v0\.21\.[0-5]$ ]]; then
+    fail "image $version does not support the legacy installer; migrate relay $relay_id first"
+    return 1
+  fi
   if [[ -L "$relay_dir" || -L "$current" || -L "$next" ||
     ( -e "$current" && ! -f "$current" ) || ( -e "$next" && ! -f "$next" ) ]]; then
     fail "unexpected relay installation files; inspect $relay_dir"
@@ -2091,7 +3586,19 @@ relay_main() (
     fail "relay runtime directory must be root-owned with mode 0700; inspect $relay_dir"
     return 1
   fi
-  local live=""
+  local live="" legacy_container
+  legacy_container="$(relay_project_id "awg-forge-relay-$relay_id")" || return 1
+  if [[ -n "$legacy_container" ]]; then
+    live="$(relay_live_config)" && [[ -n "$live" ]] || return 1
+    relay_legacy_identity "$live" "$legacy_container" || {
+      fail "FOREIGN_OWNER id=$relay_id"
+      return 1
+    }
+  fi
+  if [[ "$action" == recover ]]; then
+    if [[ -f "$next" ]]; then relay_recover_update; return; fi
+    action=status
+  fi
   if [[ -f "$next" ]]; then
     if [[ "$action" == apply ]]; then
       relay_recover_update || { fail "could not recover relay update; inspect $relay_dir"; return 1; }
@@ -2112,7 +3619,13 @@ relay_main() (
       return
       ;;
     remove)
-      relay_remove_installation "$live"
+      local cleanup_mode=offline
+      if [[ -n "$legacy_container" ]] &&
+        [[ "$(docker inspect --type container --format '{{.State.Running}} {{.State.Paused}}' "$legacy_container")" == "true false" ]]; then
+        cleanup_mode=online
+      fi
+      relay_remove_installation "$live" || return 1
+      printf 'RELAY_REMOVED id=%s cleanup=verified mode=%s\n' "$relay_id" "$cleanup_mode"
       return
       ;;
   esac
@@ -2138,14 +3651,25 @@ relay_main() (
 
   relay_check_local_awg_ports "$listen_port" || return 1
 
-  mkdir -p -- "$relay_dir/runtime" || return 1
-  local draft
+  # Claim a free path exclusively so a concurrent installer cannot supply
+  # directories that this attempt would later remove.
+  if [[ "$owner" == free ]]; then
+    mkdir -- "$relay_dir" || return 1
+    if ! mkdir -- "$relay_dir/runtime"; then
+      rmdir -- "$relay_dir"
+      return 1
+    fi
+  else
+    mkdir -p -- "$relay_dir/runtime" || return 1
+  fi
+  local draft=""
+  trap 'if [[ -n "$draft" ]]; then rm -f -- "$draft"; fi
+    if [[ "$owner" == free ]]; then rmdir -- "$relay_dir/runtime" "$relay_dir"; fi' EXIT
   draft="$(mktemp "$relay_dir/.compose.XXXXXX")" || return 1
-  trap 'rm -f -- "$draft"' EXIT
   relay_write_compose "$draft" && mv -f -- "$draft" "$next" || return 1
   trap - EXIT
   if ! relay_compose "$next" pull; then
-    rm -- "$next"
+    relay_discard_legacy_candidate
     return 1
   fi
   if [[ -f "$current" ]] && cmp -s -- "$current" "$next"; then
@@ -2159,7 +3683,7 @@ relay_main() (
   fi
   if ! relay_validate "ghcr.io/astronaut808/awg-forge:${version#v}" \
     "$relay_id" "$listen_port" "$target_host" "$target_port" "$local_ip" "$interface"; then
-    rm -- "$next"
+    relay_discard_legacy_candidate
     return 1
   fi
   if [[ -f "$current" ]]; then
@@ -2179,7 +3703,7 @@ relay_main() (
   if [[ -f "$current" ]]; then
     relay_restore || { fail "previous relay could not be restarted"; return 1; }
   fi
-  rm -- "$next"
+  relay_discard_legacy_candidate
   return 1
 )
 

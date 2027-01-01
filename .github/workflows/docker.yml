@@ -8,6 +8,10 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      release_digest:
+        description: Registry digest of the verified versioned release image
+        value: ${{ jobs.publish.outputs.release_digest }}
 
 permissions:
   contents: read
@@ -159,6 +163,8 @@ jobs:
     name: Publish linux/amd64 image
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    outputs:
+      release_digest: ${{ steps.push.outputs.release_digest }}
     permissions:
       contents: read
       packages: write # Required only for publishing the built image to GHCR.
@@ -190,15 +196,66 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Push the verified image
+        id: push
         env:
           TAGS: ${{ needs.validate.outputs.tags }}
           IMAGE_ID: ${{ steps.loaded.outputs.id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -n "$TAGS"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            release_json=$(mktemp)
+            release_status=$(curl --silent --show-error --output "$release_json" --write-out '%{http_code}' \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")
+            case "$release_status" in
+              200)
+                asset=relay-manager-linux-amd64.json
+                jq -e --arg asset "$asset" 'any(.assets[]?; .name == $asset)' "$release_json" >/dev/null || {
+                  echo "Existing release has no relay manager manifest; refusing to replace its image" >&2
+                  exit 1
+                }
+                gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --output existing-manifest.json
+                existing_ref=$(jq -er --arg version "$GITHUB_REF_NAME" --arg repo "${IMAGE_NAME,,}" '
+                  select(.schema == 1 and .version == $version) |
+                  .image | select(startswith($repo + "@sha256:") and test("@sha256:[a-f0-9]{64}$"))
+                ' existing-manifest.json)
+                docker pull --platform linux/amd64 "$existing_ref"
+                test "$(docker image inspect --format '{{.Id}}' "$existing_ref")" = "$IMAGE_ID" || {
+                  echo "Built image differs from the digest pinned by the existing release manifest" >&2
+                  exit 1
+                }
+                version_ref="${IMAGE_NAME,,}:${GITHUB_REF_NAME#v}"
+                remote_digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$version_ref")
+                [[ "$remote_digest" =~ ^sha256:[a-f0-9]{64}$ && "${IMAGE_NAME,,}@$remote_digest" == "$existing_ref" ]] || {
+                  echo "Version tag no longer matches the existing release manifest" >&2
+                  exit 1
+                }
+                printf 'release_digest=%s\n' "${existing_ref##*@}" >> "$GITHUB_OUTPUT"
+                echo "Existing release image matches its manifest; skipping all image tag pushes"
+                exit 0
+                ;;
+              404) ;;
+              *) echo "Could not safely check existing release (HTTP $release_status)" >&2; exit 1 ;;
+            esac
+          fi
           while IFS= read -r tag; do
             [[ "$tag" == "${IMAGE_NAME,,}:"* ]]
             docker image tag "$IMAGE_ID" "$tag"
-            docker image push "$tag"
+            if [[ "$GITHUB_REF" == refs/tags/v* && "$tag" == "${IMAGE_NAME,,}:${GITHUB_REF_NAME#v}" ]]; then
+              docker image push "$tag" | tee release-push.log
+              digest=$(awk -v version="${GITHUB_REF_NAME#v}:" '$1 == version && $2 == "digest:" {print $3}' release-push.log)
+              [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+              reference="${IMAGE_NAME,,}@$digest"
+              test "$(docker image inspect --format '{{.Id}}' "$reference")" = "$IMAGE_ID"
+              printf 'release_digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+            else
+              docker image push "$tag"
+            fi
           done <<< "$TAGS"
