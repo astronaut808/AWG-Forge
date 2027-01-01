@@ -427,8 +427,10 @@ printf '%s\n' RELAY_MANAGER_INSTALLER_MANIFEST_OK
   cp -R -- "$relay_root/.manager" "$relay_root/$relay_id" "$relay_root/$token" "$first/"
   jq -cn --arg id "$relay_id" --arg token "$token" '{schema:1,revision:1,entries:{($id):{id:$id,token:$token}},
     tombstones:{},transactions:{}}' >"$first/.manager/store/state.json"
-  : >"$first/.manager/install.json"
-  relay_manager_installation() { printf '%s\n' '{}'; }
+  jq -cn --arg version "$RELAY_MANAGER_VERSION" \
+    --arg digest "$RELAY_MANAGER_IMAGE_REPO@sha256:$(printf '%064d' 1)" \
+    --arg image_id "sha256:$(printf '%064d' 2)" --arg identity "$(printf '%032d' 3)" \
+    '{version:$version,digest:$digest,image_id:$image_id,identity:$identity}' >"$first/.manager/install.json"
   relay_manager_start() { touch "$dir/start-request"; return 2; }
   rm -- "$dir/manifest-request"
   if apply_panel "$relay_id" v0.21.5 >"$dir/result" 2>&1; then exit 1; fi
