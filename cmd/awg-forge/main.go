@@ -36,6 +36,9 @@ func run(args []string) error {
 	if len(args) == 0 {
 		return usage()
 	}
+	if args[0] == "relay-manager" {
+		return runRelayManager(args[1:])
+	}
 	if args[0] == "updates" {
 		return runUpdates()
 	}
@@ -247,7 +250,7 @@ func runClientEnabled(cfg config.Config, svc *app.Service, id string, enabled bo
 }
 
 func usage() error {
-	return errors.New("usage: awg-forge init|serve|render|doctor|backup|restore|support-bundle|updates|firewall|logs|db|tls|client|tunnel")
+	return errors.New("usage: awg-forge init|serve|render|doctor|backup|restore|support-bundle|updates|firewall|logs|db|tls|client|tunnel|relay-manager")
 }
 
 func runDB(cfg config.Config, args []string) error {

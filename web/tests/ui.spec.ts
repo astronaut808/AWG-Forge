@@ -917,7 +917,7 @@ for (const profile of ["awg_2_0", "awg_3"]) {
 }
 
 
-test("UDP relay installation, client assignment, and configuration export", async ({ page, m, session }) => {
+test("UDP relay installation, client assignment, configuration export, and confirmed removal", async ({ page, m, session }, testInfo) => {
   await openDashboard(page, m, session);
   await page.locator(".main-nav").getByRole("button", { name: m.dashboard.tunnels, exact: true }).click();
   const tunnel = await createTunnel(page, m, "awg_2_0");
@@ -958,6 +958,7 @@ test("UDP relay installation, client assignment, and configuration export", asyn
   const relayID = configured.relays![0].id;
   const command = dialog.getByLabel(m.relays.installCommand, { exact: true });
   await expect(command).toHaveValue(new RegExp(`--id ${relayID} --listen-port ${publicPort} --target ${target}:${configured.listen_port}$`));
+  await expect(dialog.getByLabel(m.relays.removeCommand, { exact: true })).toHaveValue(`sudo bash ./awg-forge-install.sh relay remove --id ${relayID}`);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await dialog.getByRole("button", { name: m.relays.copy, exact: true }).first().click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(await command.inputValue());
@@ -1026,6 +1027,10 @@ test("UDP relay installation, client assignment, and configuration export", asyn
   await dialog.getByRole("button", { name: m.common.save, exact: true }).click();
   await expect(relayRow).toContainText(`${host}:${publicPort + 1}`);
   await expect(dialog).not.toBeVisible();
+  await relayRow.getByRole("button", { name: m.relays.installation, exact: true }).click();
+  await expect(command).toHaveValue(new RegExp(`--id ${relayID} --listen-port ${publicPort + 1} --target ${newTarget}:${configured.listen_port}$`));
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
   await openClients();
   await expect(client.getByText(m.common.stale, { exact: true })).toBeVisible();
   await expect(direct.getByText(m.common.stale, { exact: true })).toHaveCount(0);
@@ -1040,10 +1045,72 @@ test("UDP relay installation, client assignment, and configuration export", asyn
   await expect(client.getByText(m.relays.clientBadge, { exact: true })).toHaveCount(0);
 
   await openRelays();
-  await relayRow.getByRole("button", { name: m.common.delete, exact: true }).click();
-  await dialog.getByRole("button", { name: m.common.delete, exact: true }).click();
+  const openRemoval = relayRow.getByRole("button", { name: m.common.delete, exact: true });
+  const remove = dialog.getByRole("button", { name: m.common.delete, exact: true });
+  const removed = dialog.getByRole("radio", { name: m.relays.deleteRemoved, exact: true });
+  const removalOutput = dialog.getByRole("textbox", { name: m.relays.deleteOutput, exact: true });
+  const exitZero = dialog.getByRole("checkbox", { name: m.relays.deleteExitZero, exact: true });
+  await openRemoval.click();
+  await expect(remove).toBeDisabled();
+  await expect(removed).toBeFocused();
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Tab");
+  await expect(removalOutput).toBeFocused();
+  const offlineResult = `RELAY_REMOVED id=${relayID} cleanup=verified mode=offline`;
+  await removalOutput.fill(offlineResult);
+  await expect(remove).toBeDisabled();
+  await exitZero.check();
+  await removalOutput.fill(`RELAY_REMOVED id=${relayID} cleanup=verified mode=online`);
+  await expect(remove).toBeEnabled();
+  for (const failedOutput of [
+    `RELAY_UNKNOWN id=${relayID}`,
+    `RECOVERY_REQUIRED id=${relayID}`,
+    `RELAY_REMOVED id=${relayID}`,
+    `RELAY_REMOVED id=${relayID} cleanup=failed mode=offline`,
+    `RELAY_REMOVED id=0123456789abcdef cleanup=verified mode=offline`,
+    `RELAY_REMOVED id=${relayID}0 cleanup=verified mode=offline`,
+  ]) {
+    await removalOutput.fill(failedOutput);
+    await removalOutput.press("Enter");
+    await expect(remove).toBeDisabled();
+    await expect(dialog.getByText(m.relays.deleteInvalidOutput, { exact: true })).toBeVisible();
+  }
+  expect((await state()).relays?.some(({ id }) => id === relayID)).toBe(true);
+  const evidenceDirectory = process.env.AWG_UI_EVIDENCE_DIR;
+  if (evidenceDirectory) {
+    await dialog.screenshot({ path: join(evidenceDirectory, `${testInfo.project.name}-relay-removal-invalid.png`), animations: "disabled" });
+  }
+  await page.keyboard.press("Escape");
+  await expect(openRemoval).toBeFocused();
+  await openRemoval.click();
+  await expect(removed).not.toBeChecked();
+  await expect(remove).toBeDisabled();
+  await removed.check();
+  await expect(exitZero).not.toBeChecked();
+  await expect(removalOutput).toHaveValue("");
+  await removalOutput.fill(offlineResult);
+  await exitZero.check();
+  await expect(remove).toBeEnabled();
+  if (evidenceDirectory) {
+    await dialog.screenshot({ path: join(evidenceDirectory, `${testInfo.project.name}-relay-removal-offline.png`), animations: "disabled" });
+  }
+  await remove.click();
   await expect(relayRow).toHaveCount(0);
   await expect(relayTab).toHaveText(m.relays.title);
+  const addRelay = tunnel.getByRole("button", { name: m.relays.add, exact: true });
+  await expect(addRelay).toBeFocused();
+
+  await addRelay.click();
+  await dialog.getByRole("textbox", { name: m.relays.host, exact: true }).fill("never-installed.example.com");
+  await dialog.getByRole("button", { name: m.common.save, exact: true }).click();
+  await expect(dialog.getByLabel(m.relays.installCommand, { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  const neverInstalled = tunnel.getByRole("listitem").filter({ hasText: "never-installed.example.com" });
+  await neverInstalled.getByRole("button", { name: m.common.delete, exact: true }).click();
+  await dialog.getByRole("radio", { name: m.relays.deleteNeverInstalled, exact: true }).check();
+  await expect(removalOutput).toHaveCount(0);
+  await remove.click();
+  await expect(neverInstalled).toHaveCount(0);
   await deleteTunnel(page, tunnel, m);
 });
 

@@ -2,52 +2,105 @@
 
 The client connects to the relay endpoint. The relay forwards encrypted datagrams to an existing tunnel on the exit server. The tunnel decrypts the traffic and uses its configured egress, either direct or through WARP. One relay can serve multiple clients on the same tunnel.
 
-The first release supports Ubuntu 24.04 LTS and 26.04 LTS on x86_64 relay hosts. CI runs the UDP relay smoke test on both versions. Installation and removal were also verified in a VM running Ubuntu 24.04.5 LTS x86_64. Support for relay hosts on CentOS Stream and RHEL is deferred. The exit server keeps the existing AWG-Forge platform support.
+UDP Relay checks passed on Ubuntu 24.04 and 26.04 LTS (x86_64) with Docker Compose v2. On CentOS Stream 9 (ARM64, SELinux Enforcing), checks covered only legacy UDP forwarding and the `:Z` mount label; the AWG health check did not pass. The exit server keeps the existing AWG-Forge platform support.
+
+The shared manager requires SELinux permissive or disabled; the installer rejects shared relay apply and migration apply when `getenforce` reports `Enforcing`. Legacy relay runtime mounts retain the `:Z` SELinux label when SELinux is present.
+
+One shared manager container serves all newly installed relay IDs on a host. Each ID has its own public UDP port, destination and status. Existing per-ID Compose projects (legacy relays) can run alongside the shared manager until you migrate them.
 
 ## Setup
 
 1. In the panel, open **Tunnels**, select a tunnel, and open **UDP relays**. Choose **Add relay** and enter its public address. The panel fills in the tunnel port and configured endpoint. You can enter a different DNS name or IPv4 address reachable from the relay. AWG-Forge uses the tunnel's listen port as the destination port. Leave the name blank to use the public address.
-2. Copy the install command and run it on the relay host. It downloads `install.sh` from `master` and selects the relay image for the panel's release with `--version`. The installer offers to install Docker Engine, Compose v2 and missing host tools. It reuses a working Docker installation. Enable `net.ipv4.ip_forward` on the relay host. Allow inbound UDP on the relay port in your provider firewall and allow the relay to reach the tunnel's UDP port.
+2. Copy the install command and run it on the relay host. The installer offers to install Docker Engine, Compose v2 and missing host tools and reuses a working Docker installation. Enable `net.ipv4.ip_forward` on the relay host. Allow inbound UDP on the relay port in your provider firewall and allow the relay to reach the tunnel's UDP port.
 3. When creating or editing a client, choose a relay in **Connect via**. **Direct** uses the tunnel endpoint. Export the configuration and import it on the device. After changing the relay address or port, distribute updated configurations to affected clients.
 
 Use an IPv4 DNS record for the relay hostname. The installer takes the local address and interface from the route to the exit server. Inbound UDP must reach that address and interface. For a fixed IPv4 destination, run the installer again if the route changes. For a DNS destination, the relay resolves IPv4 locally at startup and refreshes it every minute. It keeps the current address while it remains in the DNS answer, and retains the current rules if resolution temporarily fails.
 
-## Operations
+## Commands on the relay host
 
-The install command from the panel downloads `install.sh` to the current directory on the relay host as `awg-forge-install.sh`. Reuse that file, or download the script from `master` to run maintenance commands.
+The panel command downloads the installer from `master` as `awg-forge-install.sh` and runs it with the relay's exact ID and settings. Use the current installer for maintenance commands. A cached legacy installer uses the old per-ID layout.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/astronaut808/awg-forge/master/install.sh -o awg-forge-install.sh
+curl -fsSL https://raw.githubusercontent.com/astronaut808/awg-forge/master/install.sh -o awg-forge-install.sh &&
+  sudo bash ./awg-forge-install.sh relay --version v0.22.0 --id 0123456789abcdef --listen-port 30001 --target exit.example.com:51820
 ```
 
-To find the relay ID in the panel, open **Tunnels**, select the tunnel, and go to **UDP relays**. Click **Installation** next to the relay. Copy the value after `--id` from **Install command** or **Removal command** and use it in place of `0123456789abcdef` below.
+Copy the ID from **Tunnels → UDP relays → Installation**. Replace `0123456789abcdef` in the examples with the exact value after `--id`.
+
+Panels v0.21.0 and v0.21.1 download a tagged installer. To use their commands with the shared manager, save the current installer from `master` under a separate name in a private directory. Run it with `relay` and the arguments from the panel. Use that same file for maintenance, since the original panel command overwrites `awg-forge-install.sh`.
+
+For a shared relay, `--version` identifies the compatible panel release. This installer accepts v0.21.0 through v0.21.5 and v0.22.0. The first shared ID installs manager v0.22.0. The installer reads `relay-manager-linux-amd64.json` from that GitHub release, checks the version and the official GHCR repository, then pulls the image by its SHA-256 digest. Applying or reapplying a shared ID keeps the recorded digest and image ID. Explicit upgrades use the same release manifest check.
+
+Panels v0.21.2 through v0.21.5 download the installer from `master`. Before the release manifest is published, a direct HTTP 404 from GitHub allows these panels to install a free ID as a legacy relay with the panel's image version on a host without a manager installation or its metadata. The installer prints a warning. A redirected 404, any other download error or an invalid manifest stops installation. This exception applies only to those four panel versions and only to a new ID. Migration and upgrades require the manifest.
+
+For an existing legacy ID, `--version` selects its own image from v0.21.0 through v0.21.5. Migrate the ID before using a newer panel's command.
 
 ```bash
+sudo bash ./awg-forge-install.sh relay list
+sudo bash ./awg-forge-install.sh relay status
 sudo bash ./awg-forge-install.sh relay status --id 0123456789abcdef
-```
-
-To remove the relay after reassigning its clients, run the following command on the relay host.
-
-```bash
-sudo bash ./awg-forge-install.sh relay remove --id 0123456789abcdef
-```
-
-The container starts with Docker and restores its own rules. The status command checks the container and host rules. The panel checks the public endpoint at startup and repeats the check about once a minute. The exit server initiates an AWG handshake through the relay using a temporary peer without tunnel routes. The panel shows the result and the time of the last successful check. This verifies the round trip between the servers. To verify a particular client network or Internet egress, connect from that network and test traffic.
-
-If the panel shows no response, generate traffic through the relay and run the following command while the UDP flows are active. It checks the local setup and looks for an unanswered forwarded flow and a separate unanswered flow from a different source IP to the same translated UDP port in the same conntrack zone. This indicates a possible mismatch. The panel handshake and a client traffic test are the checks for recovery. The command requires v0.21.2 or later on the relay host.
-
-```bash
 sudo bash ./awg-forge-install.sh relay diagnose --id 0123456789abcdef
 ```
 
-For an exit with multiple IPv4 addresses, upgrade the **exit server** to v0.21.2 or later. Its bundled userspace runtime retains the receiving address when Linux UDP GRO is enabled, so it can reply from that address. As a temporary recovery or after rolling the exit back to v0.21.1, you can set the relay destination to the exit's primary IPv4 if the tunnel listens there. Run the updated install command and verify an AWG handshake and client traffic in both directions.
+`list` shows local shared and legacy IDs and their ports, destinations and statuses when available. `status` checks the manager without an ID and a single relay with an ID. `diagnose` reports diagnostic information for the specified ID.
 
-After changing a relay, run the updated install command on the relay host. A destination address change requires reinstalling the relay even when client configs stay current. To remove a relay, reassign its clients, run `relay remove` on the relay host, and delete the relay in the panel. Remove the tunnel's relays before changing its listen port or deleting the tunnel.
+`ACTIVE` indicates a successful local check. `DEGRADED` indicates a warning, for example when a DNS failure leaves the last verified mapping in use. `ERROR` indicates a failed local check. `RECOVERY_REQUIRED` calls for recovery before changing the ID. `OFFLINE` indicates that a live status is unavailable and rules may still exist on the host. If Docker is inaccessible, the installer reports `DOCKER_UNAVAILABLE` and may show on-disk entries as `UNVERIFIED`. Use the panel's AWG handshake and a client traffic test to verify forwarding and egress.
 
-The relay uses a separate Compose project. The container manages its own iptables-nft rules, and the Linux kernel forwards packets. Allocate a free UDP port. Check that existing host firewall rules and any third-party firewall chains allow the traffic.
+If installation reports a UDP port conflict, check the host listeners and `relay list`, then change the public port for the same ID in the panel and run its updated install command. Repeat the command after changing the destination address as well. If the public endpoint changed, export fresh configurations only for clients assigned to that ID. A change to the destination alone leaves their client endpoint intact.
 
-For a manual rollback to v0.20.0, stop the exit server and save a separate copy of its v4 data directory. Restore the v3 backup made before upgrading, then start v0.20.0. Starting v0.20.0 on the v4 data directory can discard relay settings and client assignments. You can also install v0.20.0 with a fresh data directory and recreate the tunnels and clients. Reimport direct client configurations and remove the relay from its host if it is no longer needed. See [backup and restore](diagnostics.md#encrypted-backup--restore).
+The Linux kernel forwards packets using managed iptables rules. Keep the UDP port free and check the host's firewall rules, including third-party chains. Managed forwarding rules are appended to `FORWARD`, so earlier rules take precedence.
 
-If installation is interrupted, rerun the install command. The installer checks the running container and either keeps the new configuration or restores the previous one. Relay forwarding rules are appended to `FORWARD`, so existing firewall rules take precedence.
+## Remove a relay
 
-The relay records its active IPv4 addresses and UDP ports on the host before installing DNAT. Removal uses that record to clear matching conntrack entries even after a firewall reload. For legacy installations without this record, cleanup can recover the tuple from surviving managed rules.
+1. Reassign its clients and export updated configurations for the affected clients.
+2. Run the exact removal command from **Installation** on the relay host. Check the exit code immediately after running it.
+
+```bash
+sudo bash ./awg-forge-install.sh relay remove --id 0123456789abcdef
+printf 'exit=%s\n' "$?"
+```
+
+3. If the command returned `exit=0` and printed `RELAY_REMOVED id=0123456789abcdef cleanup=verified mode=online` for the expected ID, open **Delete relay**, paste the full result line, and confirm the exit code. Verified cleanup with `mode=offline` also qualifies. Keep the panel record if the result is unknown, the ID differs, or the command failed.
+
+If you lost the result of a legacy removal, repeat `relay remove --id ID`. The installer saves a private record of verified cleanup outside the relay directory. A retry checks the ID, ownership, Docker project and firewall rules before confirming removal. Reusing the ID invalidates the old record. Docker and `iptables-save` must be available.
+
+If the install command was never run for this ID, choose that separate confirmation after reassigning its clients. An attempted installation with an unknown result requires host verification. Remove a tunnel's relay records before changing its listen port or deleting the tunnel.
+
+## Recover, migrate or update the manager
+
+After resolving the reported cause of `RECOVERY_REQUIRED`, recover the affected ID and check its status again. An interrupted manager upgrade blocks changes until you run `relay recover` without `--id`.
+
+```bash
+sudo bash ./awg-forge-install.sh relay recover --id 0123456789abcdef
+```
+
+To move a legacy ID to the shared manager, first run a dry run. Migration requires `iptables-save` and `ss`. Stopping a running legacy container during migration requires cgroup v2 with access to its `cgroup.kill` file. Review the target and public port. Copy the hash from the `PLAN` line and use it in place of `HASH`. If the installer reports `STALE_PLAN`, run the dry run again. A migration can briefly interrupt forwarding for the affected ID.
+
+```bash
+sudo bash ./awg-forge-install.sh relay migrate --id 0123456789abcdef
+sudo bash ./awg-forge-install.sh relay migrate --id 0123456789abcdef --apply --plan HASH
+```
+
+Use `--to legacy` for both steps to move a previously migrated ID back using its retained legacy configuration. The reverse dry run produces its own hash. After migration, verify the AWG handshake and client traffic. Clients can keep their existing configurations when the endpoint stays the same.
+
+```bash
+sudo bash ./awg-forge-install.sh relay migrate --id 0123456789abcdef --to legacy
+sudo bash ./awg-forge-install.sh relay migrate --id 0123456789abcdef --to legacy --apply --plan HASH
+```
+
+Update the shared manager separately during a maintenance window. Use a release supported by the installer in place of `VERSION`. Rollback requires a retained compatible previous image. Both commands operate on the shared manager across all its IDs.
+
+```bash
+sudo bash ./awg-forge-install.sh relay upgrade --version VERSION
+sudo bash ./awg-forge-install.sh relay rollback
+```
+
+## Troubleshooting traffic and the exit server
+
+The panel's check sends an AWG handshake through the relay from the exit server. Its result and the time of the last successful check cover the round trip between the servers. Check traffic from the client's network to verify access from that network and Internet egress.
+
+For a legacy relay running v0.21.2 or later, generate traffic while running `relay diagnose`. It can report a possible return-path mismatch when it finds an unanswered forwarded flow and a separate unanswered flow from another IP to the same translated UDP port and conntrack zone. For a shared relay, `relay diagnose` reports its local state.
+
+For an exit with multiple IPv4 addresses, upgrade the **exit server** to v0.21.2 or later. Its bundled userspace runtime keeps the receiving address with Linux UDP GRO enabled, so it can reply from that address. If you have rolled the exit back to v0.21.1, you can temporarily set the destination to its primary IPv4 if the tunnel listens there. Run the updated install command, then verify the AWG handshake and traffic in both directions.
+
+For a manual exit-server rollback to v0.20.0, stop the server and save a separate copy of its v4 data directory. Restore the v3 backup made before upgrading, then start v0.20.0. Starting v0.20.0 on the v4 data directory can discard relay settings and client assignments. You can also install v0.20.0 with a fresh data directory and recreate the tunnels and clients. Reimport direct client configurations and remove the relay from its host if it is no longer needed. See [backup and restore](diagnostics.md#encrypted-backup--restore).

@@ -67,10 +67,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          DIGEST: ${{ needs.image.outputs.release_digest }}
         run: |
           set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          asset=relay-manager-linux-amd64.json
+          jq -cn --arg version "$TAG" --arg image "ghcr.io/$(printf %s "$GITHUB_REPOSITORY" | tr "[:upper:]" "[:lower:]")@$DIGEST" \
+            '{schema:1,version:$version,image:$image}' > "$asset"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            names=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            if ! grep -Fxq "$asset" <<<"$names"; then
+              echo "Existing release has no relay manager manifest; manual recovery required" >&2
+              exit 1
+            fi
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --output previous-manifest.json
+            cmp -s "$asset" previous-manifest.json || { echo "Refusing to replace release manifest" >&2; exit 1; }
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file release-notes.md
           else
-            gh release create "$TAG" --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file release-notes.md
+            gh release create "$TAG" --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file release-notes.md "$asset"
           fi

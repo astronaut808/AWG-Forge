@@ -521,12 +521,12 @@ upgrade_main
 printf 'OK   upgrade accepts a resolved managed env_file path\n'
 
 setup_case compose-legacy-interpolated-env-file
-compose_env_file_shape=legacy-interpolated
+compose_env_file_shape="legacy-interpolated"
 upgrade_main
 printf 'OK   upgrade uses Compose interpolation when resolved metadata is unavailable\n'
 
 setup_case compose-legacy-interpolated-wrong-path
-compose_env_file_shape=legacy-interpolated
+compose_env_file_shape="legacy-interpolated"
 compose_interpolated_path=.env.override
 if upgrade_main >upgrade.log 2>&1; then
   printf 'FAIL upgrade accepted a non-managed env_file resolved by older Compose\n' >&2
@@ -536,7 +536,7 @@ grep -Fq 'cannot be restored safely' upgrade.log
 printf 'OK   upgrade rejects a non-managed env_file resolved by older Compose\n'
 
 setup_case compose-legacy-included-env-file
-compose_env_file_shape=legacy-included
+compose_env_file_shape="legacy-included"
 if upgrade_main >upgrade.log 2>&1; then
   printf 'FAIL upgrade used outer interpolation for an included service\n' >&2
   exit 1
