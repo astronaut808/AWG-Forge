@@ -143,6 +143,161 @@ grep -Fxq DOCKER_UNAVAILABLE <<<"$result"
 grep -Fxq "$legacy_id"$'\tlegacy\t30001\trelay.example:51820\tUNVERIFIED' <<<"$result"
 printf '%s\n' 'RELAY_MANAGER_INSTALLER_OWNERSHIP_OK'
 
+(
+  TEST_DOCKER_UP=true
+  : >"$manager_upgrade"
+  relay_upgrade_recover() { touch "$dir/upgrade-recovery"; }
+  for op in recover remove upgrade rollback; do
+    case "$op" in
+      recover|remove) args=("$op" --id "$legacy_id") ;;
+      upgrade) args=(upgrade --version v0.22.0) ;;
+      rollback) args=(rollback) ;;
+    esac
+    if relay_main "${args[@]}" 2>"$dir/error"; then exit 1; fi
+    grep -Fq 'run relay recover without --id' "$dir/error"
+    [[ ! -e "$dir/upgrade-recovery" && -f "$manager_upgrade" ]]
+  done
+  relay_main recover
+  [[ -f "$dir/upgrade-recovery" ]]
+  rm -- "$manager_upgrade"
+)
+printf '%s\n' RELAY_MANAGER_INSTALLER_UPGRADE_SCOPE_OK
+
+(
+  TEST_DOCKER_UP=true
+  id=1234567890abcdef
+  cp -- "$manager_store/state.json" "$dir/original-state"
+  path="$relay_root/$id"
+  marker="$relay_root/.removed-$id"
+  cleanup_fail=""
+  interrupted=false
+  interrupt_rmdir=false
+  rules_fail=false
+  fail_after_cleanup=false
+  fail_receipt=false
+  mv() {
+    if [[ "$fail_receipt" == true && "${!#}" == "$marker" ]]; then return 1; fi
+    if command -v gmv >/dev/null; then gmv "$@"; else command mv "$@"; fi
+  }
+  iptables-save() { [[ "$rules_fail" == false ]] && printf '%s' "$TEST_SAVED_RULES"; }
+  docker() {
+    case "$1 $2" in
+      'context inspect') printf '%s\n' unix:///test/docker.sock ;;
+      'ps -aq') printf '%s' "$TEST_FOREIGN_PROJECT" ;;
+      'image inspect') [[ "$3" == fixture ]] ;;
+      *) return 1 ;;
+    esac
+  }
+  relay_compose() { [[ "$2 $3" == 'config --images' ]] && printf '%s\n' fixture; }
+  relay_runtime_action() {
+    [[ "$2" == remove ]] || return 1
+    cat -- "$1" >>"$dir/removal-actions"
+    if [[ "$fail_after_cleanup" == true ]]; then rules_fail=true; fi
+    [[ "${1##*/}" != "$cleanup_fail" ]]
+  }
+  rmdir() {
+    if [[ "$interrupt_rmdir" == true && "${!#}" == "$path" ]]; then return 1; fi
+    command rmdir "$@"
+  }
+  rm() {
+    if [[ "$interrupted" == true && "${!#}" == "$path/compose.next.yaml" ]]; then
+      command rm -- "$path/compose.yaml" || return 1
+      return 1
+    fi
+    command rm "$@"
+  }
+  remove() { relay_main remove --id "$id" >"$dir/result" 2>&1; }
+  reject_remove() {
+    if remove; then exit 1; fi
+    if grep -Fq RELAY_REMOVED "$dir/result"; then exit 1; fi
+  }
+  confirm_remove() {
+    remove
+    grep -Fxq "RELAY_REMOVED id=$id cleanup=verified mode=offline" "$dir/result"
+    [[ ! -e "$path" && -f "$marker" ]]
+  }
+  reject_remove
+  grep -Fq RELAY_UNKNOWN "$dir/result"
+  mkdir -p -- "$path/runtime"
+  printf '%s\n' 30001 >"$path/compose.yaml"
+  printf '%s\n' 30002 >"$path/compose.next.yaml"
+  rules_fail=true
+  reject_remove
+  [[ ! -e "$dir/removal-actions" && -d "$path/runtime" ]]
+  rules_fail=false
+  cleanup_fail=compose.yaml
+  reject_remove
+  [[ -f "$path/compose.yaml" && -f "$path/compose.next.yaml" && ! -e "$marker" ]]
+  [[ "$(cat -- "$dir/removal-actions")" == $'30002\n30001' ]]
+  cleanup_fail=""
+  fail_after_cleanup=true
+  reject_remove
+  [[ -d "$path/runtime" && -f "$path/compose.yaml" && -f "$path/compose.next.yaml" && ! -e "$marker" ]]
+  fail_after_cleanup=false
+  fail_receipt=true
+  reject_remove
+  [[ -d "$path/runtime" && -f "$path/compose.yaml" && -f "$path/compose.next.yaml" && ! -e "$marker" ]]
+  fail_receipt=false
+  interrupted=true
+  reject_remove
+  [[ -f "$marker" && ! -e "$path/compose.yaml" && -f "$path/compose.next.yaml" ]]
+  interrupted=false
+  rules_fail=true
+  reject_remove
+  [[ -f "$marker" && -f "$path/compose.next.yaml" ]]
+  rules_fail=false
+  : >"$dir/removal-actions"
+  interrupt_rmdir=true
+  reject_remove
+  [[ -d "$path" && ! -e "$path/compose.next.yaml" && -f "$marker" ]]
+  interrupt_rmdir=false
+  touch "$path/foreign"
+  reject_remove
+  [[ -f "$path/foreign" ]]
+  rm -- "$path/foreign"
+  confirm_remove
+  confirm_remove
+  [[ ! -s "$dir/removal-actions" ]]
+  TEST_DOCKER_UP=false
+  reject_remove
+  TEST_DOCKER_UP=true
+  TEST_FOREIGN_PROJECT="$(printf '%064d' 1)"
+  reject_remove
+  TEST_FOREIGN_PROJECT=""
+  rules_fail=true
+  reject_remove
+  rules_fail=false
+  TEST_SAVED_RULES="--comment awg-forge-relay-$id-dnat"
+  reject_remove
+  TEST_SAVED_RULES=""
+  for phase in PREPARED ROLLED_BACK COMMITTED; do
+    jq -cn --arg id "$id" --arg phase "$phase" '
+      {schema:1,revision:1,entries:{},tombstones:{},transactions:{tx:{id:$id,phase:$phase}}} |
+      if $phase == "COMMITTED" then .transactions.tx.action="migrate-to-legacy" |
+        .tombstones[$id]={id:$id} else . end
+    ' >"$manager_store/state.json"
+    if [[ "$phase" == PREPARED ]]; then reject_remove; else confirm_remove; fi
+  done
+  # A reused ID must never inherit an old receipt, even if its new apply fails.
+  relay_shared_dispatch() { return 1; }
+  if relay_main --id "$id" --version v0.21.5 --listen-port 30001 --target relay.example:51820 \
+    >"$dir/result" 2>&1; then exit 1; fi
+  [[ ! -e "$marker" ]]
+  reject_remove
+  grep -Fq RELAY_UNKNOWN "$dir/result"
+  mkdir -- "$path"
+  printf '%s\n' 30003 >"$path/compose.yaml"
+  confirm_remove
+  relay_id=1234567890abcdee
+  relay_record_owner "$id" test
+  [[ ! -e "$marker" ]]
+  reject_remove
+  grep -Fq FOREIGN_OWNER "$dir/result"
+  rm -- "$manager_owner/$relay_id.json" "$manager_owner/$id.token"
+  mv -- "$dir/original-state" "$manager_store/state.json"
+)
+printf '%s\n' RELAY_MANAGER_INSTALLER_LEGACY_RECEIPT_OK
+
 # A removed local manifest can only be recovered by its pinned digest. A
 # different image ID after the pull must fail before any service mutation.
 (

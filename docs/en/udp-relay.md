@@ -62,11 +62,13 @@ printf 'exit=%s\n' "$?"
 
 3. If the command returned `exit=0` and printed `RELAY_REMOVED id=0123456789abcdef cleanup=verified mode=online` for the expected ID, open **Delete relay**, paste the full result line, and confirm the exit code. Verified cleanup with `mode=offline` also qualifies. Keep the panel record if the result is unknown, the ID differs, or the command failed.
 
+If you lost the result of a legacy removal, repeat `relay remove --id ID`. The installer saves a private record of verified cleanup outside the relay directory. A retry checks the ID, ownership, Docker project and firewall rules before confirming removal. Reusing the ID invalidates the old record. Docker and `iptables-save` must be available.
+
 If the install command was never run for this ID, choose that separate confirmation after reassigning its clients. An attempted installation with an unknown result requires host verification. Remove a tunnel's relay records before changing its listen port or deleting the tunnel.
 
 ## Recover, migrate or update the manager
 
-After resolving the reported cause of `RECOVERY_REQUIRED`, recover the affected ID and check its status again. Use `relay recover` without `--id` to recover an interrupted manager upgrade.
+After resolving the reported cause of `RECOVERY_REQUIRED`, recover the affected ID and check its status again. An interrupted manager upgrade blocks changes until you run `relay recover` without `--id`.
 
 ```bash
 sudo bash ./awg-forge-install.sh relay recover --id 0123456789abcdef

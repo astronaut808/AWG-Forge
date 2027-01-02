@@ -94,27 +94,67 @@ require_line 'docker image inspect .*"\$reference".*"\$IMAGE_ID"' "$publish" 've
 require_line '^          DIGEST: \$\{\{ needs.image.outputs.release_digest \}\}$' "$release" 'release takes the verified digest'
 require_line 'asset=relay-manager-linux-amd64.json' "$release" 'publish the manager manifest'
 
-# Exercise the release step against a file-backed GH fixture. No network or
-# credentials are required. A second release with a different digest must fail
-# before the release or attachment can be modified.
+# Run both publication steps with a file-backed GitHub and registry fixture.
+# The image step must stop a rerun before any tag push or release mutation.
 (
   fixture="$(mktemp -d)"
   trap 'rm -rf -- "$fixture"' EXIT
   cd "$fixture"
-  awk '/^      - name: Create or update release$/ {found=1}
-    found && /^        run: \|/ {run=1; next}
-    run && /^          / {print substr($0,11); next}
-    run {exit}' "$release_workflow" > publish.sh
-  [[ -s publish.sh ]]
+  export TMPDIR="$fixture"
+  extract_step() {
+    awk -v name="$2" '
+      $0 == "      - name: " name {found=1}
+      found && /^        run: \|/ {run=1; next}
+      run && /^          / {print substr($0,11); next}
+      run {exit}' "$1" > "$3"
+    [[ -s "$3" ]]
+  }
+  extract_step "$docker_workflow" 'Push the verified image' image.sh
+  extract_step "$release_workflow" 'Create or update release' publish.sh
+  # macOS ships Bash 3.2. The fixture's image name is already lowercase.
+  if (( BASH_VERSINFO[0] < 4 )); then
+    sed 's/${IMAGE_NAME,,}/${IMAGE_NAME}/g' image.sh > portable.sh
+    mv -- portable.sh image.sh
+  fi
   export TAG=v0.22.0 GITHUB_REPOSITORY=astronaut808/awg-forge
+  export GITHUB_REF_NAME="$TAG" GITHUB_REF="refs/tags/$TAG" GITHUB_API_URL=https://api.github.test
+  IMAGE_ID="sha256:$(printf '%064d' 3)"
   DIGEST="sha256:$(printf '%064d' 1)"
-  export DIGEST
+  export GITHUB_OUTPUT="$fixture/output" GH_TOKEN=fixture IMAGE_ID DIGEST
+  export IMAGE_NAME="ghcr.io/$GITHUB_REPOSITORY"
+  export TAGS="$IMAGE_NAME:${TAG#v}"$'\n'"$IMAGE_NAME:latest"
+  export asset=relay-manager-linux-amd64.json
+  curl() {
+    [[ "$1" == --silent && "$3" == --output ]] || return 1
+    if [[ ! -f created ]]; then
+      printf 404
+    else
+      if [[ -f published ]]; then
+        jq -cn --arg name "$asset" '{assets:[{name:$name}]}' > "$4"
+      else
+        printf '%s\n' '{"assets":[]}' > "$4"
+      fi
+      printf 200
+    fi
+  }
+  docker() {
+    case "$1 $2" in
+      'image tag'|'pull --platform') : ;;
+      'image push')
+        printf 'push %s\n' "$3" >>operations
+        printf '%s: digest: %s size: 1\n' "${3##*:}" "$DIGEST"
+        ;;
+      'image inspect') printf '%s\n' "$IMAGE_ID" ;;
+      'buildx imagetools') printf '%s\n' "$DIGEST" ;;
+      *) return 1 ;;
+    esac
+  }
   gh() {
     [[ "$1" == release ]] || return 1
     case "$2" in
       view)
         [[ -f created ]] || return 1
-        if [[ "$*" == *--json* && -f published ]]; then printf '%s\n' relay-manager-linux-amd64.json; fi
+        if [[ "$*" == *--json* && -f published ]]; then printf '%s\n' "$asset"; fi
         ;;
       create|upload)
         [[ ! -e published ]] || return 1
@@ -127,17 +167,32 @@ require_line 'asset=relay-manager-linux-amd64.json' "$release" 'publish the mana
       *) return 1 ;;
     esac
   }
-  export -f gh
-  bash publish.sh
+  export -f curl docker gh
+  publish_release() {
+    : > "$GITHUB_OUTPUT"
+    bash image.sh || return 1
+    grep -Fxq "release_digest=$DIGEST" "$GITHUB_OUTPUT" || return 1
+    bash publish.sh
+  }
+  publish_release
   jq -e --arg image "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" \
     '.schema == 1 and .version == "v0.22.0" and .image == $image' published >/dev/null
-  bash publish.sh
-  [[ "$(cat operations)" == $'create\nedit' ]]
+  publish_release
+  expected="push $IMAGE_NAME:${TAG#v}"$'\n'"push $IMAGE_NAME:latest"$'\ncreate\nedit'
+  [[ "$(cat operations)" == "$expected" ]]
   if DIGEST="sha256:$(printf '%064d' 2)" bash publish.sh 2>failure; then exit 1; fi
   grep -Fq 'Refusing to replace release manifest' failure
-  [[ "$(cat operations)" == $'create\nedit' ]]
-  rm -- published
-  bash publish.sh
-  [[ "$(cat operations)" == $'create\nedit\nupload\nedit' ]]
+  [[ "$(cat operations)" == "$expected" ]]
+  mv -- published saved-manifest
+  if publish_release 2>failure; then exit 1; fi
+  grep -Fq 'Existing release has no relay manager manifest' failure
+  [[ ! -s "$GITHUB_OUTPUT" && ! -e published && "$(cat operations)" == "$expected" ]]
+  # The attachment may also disappear between the image and release jobs.
+  if bash publish.sh 2>failure; then exit 1; fi
+  grep -Fq 'manual recovery required' failure
+  [[ ! -e published && "$(cat operations)" == "$expected" ]]
+  cp -- saved-manifest published
+  publish_release
+  [[ "$(cat operations)" == "$expected"$'\nedit' ]]
 )
-printf '%s\n' 'OK   release manifest idempotency and digest drift gates passed'
+printf '%s\n' 'OK   release manifest idempotency, digest drift and recovery gates passed'

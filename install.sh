@@ -1945,13 +1945,97 @@ relay_remove_pending() {
   fi
 }
 
+relay_forget_legacy_receipt() {
+  local file="$relay_root/.removed-$1"
+  [[ "$1" =~ ^[a-f0-9]{16}$ ]] || return 1
+  if relay_known_path "$file"; then
+    relay_private_file "$file" && rm -- "$file" && sync -- "$relay_root" || return 1
+  fi
+}
+
+relay_legacy_file_identity() {
+  if relay_known_path "$1"; then
+    relay_private_file "$1" && stat -c '%d:%i:%z' "$1" || return 1
+  fi
+}
+
+relay_legacy_cleanup_verified() {
+  local rules
+  relay_project_absent "awg-forge-relay-$relay_id" || return 1
+  rules="$(timeout 6 iptables-save)" || return 1
+  [[ "$rules" != *"awg-forge-relay-$relay_id-"* ]]
+}
+
+relay_write_legacy_receipt() {
+  local active pending directory
+  relay_legacy_cleanup_verified || return 1
+  directory="$(stat -c '%d:%i' "$relay_dir")" || return 1
+  active="$(relay_legacy_file_identity "$current")" && pending="$(relay_legacy_file_identity "$next")" || return 1
+  jq -cn --arg id "$relay_id" --arg directory "$directory" --arg active "$active" --arg pending "$pending" \
+    '{id:$id,directory:$directory,active:$active,pending:$pending}' | relay_atomic_write "$1"
+}
+
+relay_legacy_runtime_empty() {
+  local contents
+  if relay_known_path "$relay_dir/runtime"; then
+    relay_private_dir "$relay_dir/runtime" || return 1
+    contents="$(find "$relay_dir/runtime" -mindepth 1 -maxdepth 1 -print -quit)" && [[ -z "$contents" ]] || return 1
+  fi
+}
+
+relay_legacy_receipt_matches() {
+  local active pending directory="" contents
+  relay_private_file "$1" && relay_legacy_runtime_empty || return 1
+  if relay_known_path "$relay_dir"; then
+    relay_private_dir "$relay_dir" || return 1
+    directory="$(stat -c '%d:%i' "$relay_dir")" || return 1
+    contents="$(find "$relay_dir" -mindepth 1 -maxdepth 1 ! -name runtime ! -name compose.yaml \
+      ! -name compose.next.yaml -print -quit)" && [[ -z "$contents" ]] || return 1
+  fi
+  active="$(relay_legacy_file_identity "$current")" && pending="$(relay_legacy_file_identity "$next")" || return 1
+  # A retry can find either Compose file missing after an interrupted unlink.
+  # A replacement file must go through its own cleanup.
+  jq -es --arg id "$relay_id" --arg directory "$directory" --arg active "$active" --arg pending "$pending" '
+    length == 1 and (.[0] | .id == $id and (.directory | test("^[0-9]+:[0-9]+$")) and
+    ($directory == "" or .directory == $directory) and (.active | type == "string") and
+    (.pending | type == "string") and (.active != "" or .pending != "") and
+    ($active == "" or .active == $active) and ($pending == "" or .pending == $pending))
+  ' "$1" >/dev/null
+}
+
+relay_legacy_receipt_valid() {
+  local disk
+  ! relay_known_path "$manager_owner/$relay_id.release" || return 1
+  relay_legacy_receipt_matches "$1" || return 1
+  disk="$(relay_disk_state)" || return 1
+  jq -e --arg id "$relay_id" '
+    .entries[$id] == null and .reserved_tokens[$id] == null and
+    (all(.transactions[]; (.id != $id and .next.token != $id) or
+      ((.step // "") == "" and (.phase == "COMMITTED" or .phase == "ROLLED_BACK")))) and
+    (.tombstones[$id] == null or any(.transactions[]; .id == $id and
+      .action == "migrate-to-legacy" and .phase == "COMMITTED"))
+  ' <<<"$disk" >/dev/null && relay_legacy_cleanup_verified
+}
+
+relay_finish_legacy_remove() {
+  if [[ -d "$relay_dir/runtime" ]]; then rmdir -- "$relay_dir/runtime" || return 1; fi
+  rm -f -- "$current" "$next" && rmdir -- "$relay_dir"
+}
+
 relay_remove_installation() {
   local live="$1" cleanup_config="$current" image
   [[ -f "$current" || -f "$next" ]] || return 0
+  if [[ -n "${2:-}" ]] && ! timeout 6 iptables-save >/dev/null; then
+    fail "cannot inspect relay firewall rules; retry removal when iptables-save is available"
+    return 1
+  fi
   if [[ -f "$next" ]]; then
     image="$(relay_compose "$next" config --images relay)" || return 1
     if [[ "$live" == "$next" ]] || docker image inspect "$image" >/dev/null 2>&1; then
       cleanup_config="$next"
+    elif [[ -n "${2:-}" ]]; then
+      fail "cannot verify pending relay image; inspect $relay_dir"
+      return 1
     fi
   fi
   if [[ "$cleanup_config" == "$next" && "$live" == "$current" ]]; then
@@ -1959,11 +2043,15 @@ relay_remove_installation() {
   elif [[ -f "$cleanup_config" ]]; then
     relay_runtime_action "$cleanup_config" remove || return 1
   fi
-  if [[ -d "$relay_dir/runtime" ]]; then
-    rmdir -- "$relay_dir/runtime" || return 1
+  # A pending replacement can use a different port. Confirm cleanup for
+  # both configurations before recording a successful removal.
+  if [[ -n "${2:-}" && "$cleanup_config" == "$next" && -f "$current" ]]; then
+    relay_runtime_action "$current" remove || return 1
   fi
-  rm -f -- "$current" "$next" || return 1
-  rmdir -- "$relay_dir"
+  if [[ -n "${2:-}" ]]; then
+    relay_legacy_runtime_empty && relay_write_legacy_receipt "$2" || return 1
+  fi
+  relay_finish_legacy_remove
 }
 
 relay_recover_update() {
@@ -2530,6 +2618,7 @@ relay_list() {
 
 relay_record_owner() {
   local token="$1" tx="$2"
+  relay_forget_legacy_receipt "$relay_id" && relay_forget_legacy_receipt "$token" || return 1
   if relay_known_path "$manager_owner/$token.token"; then
     relay_private_file "$manager_owner/$token.token" &&
       [[ "$(cat -- "$manager_owner/$token.token")" == "$relay_id" ]] || return 1
@@ -3248,8 +3337,8 @@ relay_upgrade_recover() {
 relay_manager_upgrade() {
   local state candidate desired digest tx revision prepared container old
   if relay_known_path "$manager_upgrade"; then
-    relay_upgrade_recover
-    return
+    fail "RECOVERY_REQUIRED: run relay recover without --id"
+    return 1
   fi
   old="$(relay_manager_installation)" || return 1
   state="$(relay_disk_state)" || return 1
@@ -3507,10 +3596,9 @@ relay_main() (
   relay_host_paths || return 1
   if [[ "$action" == list ]]; then relay_list; return; fi
   if relay_known_path "$manager_upgrade" && [[ "$read_only" == false ]]; then
-    case "$action" in
-      recover|upgrade|rollback) relay_upgrade_recover; return ;;
-      *) fail "RECOVERY_REQUIRED: run relay recover"; return 1 ;;
-    esac
+    if [[ "$action" == recover && -z "$relay_id" ]]; then relay_upgrade_recover; return; fi
+    fail "RECOVERY_REQUIRED: run relay recover without --id"
+    return 1
   fi
   if [[ "$action" == migrate ]]; then
     have iptables-save && have ss || { fail "migration requires iptables-save and ss"; return 1; }
@@ -3529,6 +3617,7 @@ relay_main() (
   relay_dir="$relay_root/$relay_id"
   current="$relay_dir/compose.yaml"
   next="$relay_dir/compose.next.yaml"
+  local receipt="$relay_root/.removed-$relay_id"
   if [[ "$action" == recover ]] && relay_known_path "$manager_owner/$relay_id.release"; then
     relay_migration_release_guard
     return
@@ -3551,11 +3640,28 @@ relay_main() (
     relay_recover_host_id || { fail "RECOVERY_REQUIRED id=$relay_id"; return 1; }
     return
   fi
+  if [[ "$action" == apply && ( "$owner" == free || "$owner" == legacy ) ]]; then
+    relay_forget_legacy_receipt "$relay_id" || return 1
+  fi
+  if [[ "$action" == remove && "$owner" == recovery ]] && relay_known_path "$receipt" &&
+    ! relay_known_path "$manager_owner/$relay_id.json" && ! relay_known_path "$manager_owner/$relay_id.release" &&
+    ! relay_known_path "$current" && ! relay_known_path "$next" && ! relay_known_path "$relay_dir/runtime"; then
+    relay_legacy_receipt_valid "$receipt" && rmdir -- "$relay_dir" && sync -- "$relay_root" || {
+      fail "RECOVERY_REQUIRED id=$relay_id"
+      return 1
+    }
+    owner=free
+  fi
   case "$owner" in
     token) fail "FOREIGN_OWNER id=$relay_id"; return 1 ;;
     recovery) fail "RECOVERY_REQUIRED id=$relay_id"; return 1 ;;
     shared) relay_shared_dispatch; return ;;
     free)
+      if [[ "$action" == remove ]] && relay_known_path "$receipt"; then
+        relay_legacy_receipt_valid "$receipt" || { fail "RECOVERY_REQUIRED id=$relay_id"; return 1; }
+        printf 'RELAY_REMOVED id=%s cleanup=verified mode=offline\n' "$relay_id"
+        return
+      fi
       if [[ "$action" != apply ]]; then
         printf 'RELAY_UNKNOWN id=%s\n' "$relay_id" >&2
         return 1
@@ -3624,7 +3730,13 @@ relay_main() (
         [[ "$(docker inspect --type container --format '{{.State.Running}} {{.State.Paused}}' "$legacy_container")" == "true false" ]]; then
         cleanup_mode=online
       fi
-      relay_remove_installation "$live" || return 1
+      if relay_known_path "$receipt" && relay_legacy_receipt_matches "$receipt"; then
+        relay_legacy_receipt_valid "$receipt" || { fail "RECOVERY_REQUIRED id=$relay_id"; return 1; }
+        relay_finish_legacy_remove || return 1
+      else
+        relay_forget_legacy_receipt "$relay_id" && relay_remove_installation "$live" "$receipt" || return 1
+      fi
+      sync -- "$relay_root" || return 1
       printf 'RELAY_REMOVED id=%s cleanup=verified mode=%s\n' "$relay_id" "$cleanup_mode"
       return
       ;;
